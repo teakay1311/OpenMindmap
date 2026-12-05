@@ -16,15 +16,16 @@ async function check(name, fn) {
   catch (error) { results.push({ name, status: 'FAIL', error: error.stack }); console.log('FAIL', name, error.message.slice(0, 200)); await page.screenshot({ path: path.join(evidence, name.replace(/[^a-z0-9-]/gi, '_') + '.png') }).catch(() => {}) }
   fs.writeFileSync(path.join(evidence, 'results.json'), JSON.stringify({ origin, results, runtimeErrors }, null, 2))
 }
-async function seed(auto = false) {
+async function seed(auto = false, logic = false) {
   await page.goto(origin)
-  await page.evaluate(({ F, auto }) => {
+  await page.evaluate(({ F, auto, logic }) => {
     localStorage.clear()
+    if (logic) F.a.layout = { ...F.a.layout, kind: 'logic', direction: 'right' }
     for (const doc of [F.a, F.b]) localStorage.setItem('omm.project.' + doc.project_id, JSON.stringify(doc))
     localStorage.setItem('omm.registry.v3', JSON.stringify(F.registry))
     localStorage.setItem('omm.settings.v3', JSON.stringify({ ...F.settings, lastProjectId: F.a.project_id, autosaveEnabled: auto }))
     localStorage.setItem('omm.cleanShutdown', '1')
-  }, { F: fixture, auto })
+  }, { F: fixture, auto, logic })
   await page.reload(); await page.locator('svg text').filter({ hasText: /^Alpha$/ }).first().waitFor()
 }
 async function select(text, p = page) { await p.locator('svg text').filter({ hasText: new RegExp('^' + text + '$') }).first().click() }
@@ -53,6 +54,51 @@ async function exportFile(format, suffix) {
   browser = await chromium.launch({ executablePath: process.env.OMM_CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', headless: true })
   context = await browser.newContext({ viewport: { width: 1440, height: 900 }, acceptDownloads: true })
   page = attach(await context.newPage())
+  await check('multi-branch-marquee-copy-paste', async () => {
+    await seed(false, true)
+    const topic = text => page.locator('svg text').filter({ hasText: new RegExp('^' + text + '$') }).first()
+    await select('Alpha'); await page.keyboard.press('Control+c')
+    const a = await topic('Alpha').boundingBox(), b = await topic('Beta').boundingBox()
+    assert(a && b)
+    await page.mouse.move(Math.min(a.x, b.x) - 45, Math.min(a.y, b.y) - 24)
+    await page.mouse.down()
+    await page.mouse.move(Math.max(a.x + a.width, b.x + b.width) + 40, Math.max(a.y + a.height, b.y + b.height) + 30, { steps: 12 })
+    await page.mouse.up(); await page.keyboard.press('Control+c')
+    await select('Audit A'); await page.keyboard.press('Control+v'); await save()
+    const result = await disk(), added = result.topics.filter(t => !fixture.a.topics.some(old => old.id === t.id))
+    assert.equal(added.length, 3)
+    const alpha = added.find(t => t.text === 'Alpha'), beta = added.find(t => t.text === 'Beta'), leaf = added.find(t => t.text === 'Lá nhỏ')
+    assert(alpha && beta && leaf)
+    assert.equal(alpha.parent_id, result.central_topic_id); assert.equal(beta.parent_id, result.central_topic_id)
+    assert.equal(leaf.parent_id, alpha.id)
+    assert(result.crosslinks.some(c => c.source === alpha.id && c.target === beta.id))
+    await page.keyboard.press('Control+z'); await save()
+    assert.equal((await disk()).topics.length, fixture.a.topics.length)
+    await page.keyboard.press('Control+y'); await save()
+    assert.equal((await disk()).topics.length, result.topics.length)
+  })
+  await check('new-node-title-selection', async () => {
+    await seed(false, true); await select('Audit A'); await page.keyboard.press('Tab')
+    const editor = page.getByRole('textbox', { name: 'Sửa tiêu đề node', exact: true })
+    const selected = () => page.waitForFunction(() => {
+      const t = document.querySelector('textarea[aria-label="Sửa tiêu đề node"]')
+      return t && document.activeElement === t && t.selectionStart === 0 && t.selectionEnd === t.value.length && t.value.length > 0
+    })
+    await selected(); await page.keyboard.type('QA'); assert.equal(await editor.inputValue(), 'QA')
+    await page.keyboard.press('ArrowLeft')
+    await page.waitForTimeout(100)
+    assert.deepEqual(await editor.evaluate(t => [t.selectionStart, t.selectionEnd]), [1, 1])
+    await page.keyboard.press('Enter'); await page.keyboard.press('Enter'); await selected()
+    await page.keyboard.insertText('Tiếng Việt'); assert.equal(await editor.inputValue(), 'Tiếng Việt')
+    await page.keyboard.press('Enter'); await save('Tiếng Việt')
+    await select('Alpha'); await page.keyboard.press('F2')
+    assert(await editor.evaluate(t => t.selectionStart === t.selectionEnd))
+    await page.keyboard.press('Escape')
+  })
+  if (process.env.OMM_TEST_SCOPE === 'two-ui') {
+    if (results.some(r => r.status === 'FAIL') || runtimeErrors.length) process.exitCode = 1
+    return
+  }
   for (let run = 1; run <= 2; run++) {
     await check('B01-save-cancel-discard-' + run, async () => {
       await seed(); await edit('Unsaved')

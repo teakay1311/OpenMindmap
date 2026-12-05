@@ -1,8 +1,8 @@
 import { hasCrosslinkDraft, hasUnsaved, useApp, type AppState, type SaveStatus } from '../store'
-import { buildIndex, idxAncestors, getTopic, descendantsOf } from './tree'
-import { uuid } from './types'
-import { BranchClipboard, copyBranch, pasteBranch } from './clipboard'
+import { getTopic, descendantsOf } from './tree'
+import { BranchClipboard, branchRoots, copyBranches, copyBranch, pasteBranch } from './clipboard'
 import { cmdBuilders } from './commands'
+import { buildScene } from '../scene/scene'
 import { recentProjects, trashList, type TrashItem } from '../storage/projects'
 import { download } from '../io/exporters'
 
@@ -75,9 +75,7 @@ export function getBranchClipboard(): BranchClipboard | undefined {
 }
 
 function clipboardRoots(doc: NonNullable<AppState['doc']>, ids: string[]): string[] {
-  const index = buildIndex(doc)
-  const selected = new Set(ids.filter(id => index.byId.has(id)))
-  return [...selected].filter(id => idxAncestors(index, id).every(parent => !selected.has(parent.id)))
+  return branchRoots(doc, ids)
 }
 
 export function copySelection(cut = false) {
@@ -85,7 +83,7 @@ export function copySelection(cut = false) {
   if (!st.doc || !st.selection.length) return
   const source = st.doc
   const roots = clipboardRoots(source, st.selection)
-  if (!cut && roots.length !== 1) {
+  if (!cut && !roots.length) {
     st.toast('warn', 'Hãy chọn một nhánh để sao chép')
     return
   }
@@ -93,8 +91,30 @@ export function copySelection(cut = false) {
     st.toast('warn', 'Hãy chọn một nhánh để cắt')
     return
   }
-  const clip = copyBranch(source, roots[0])
-  if (!clip) return
+  let clip: BranchClipboard | null
+  try {
+    let positions: BranchClipboard['rootPositions']
+    if (!cut && roots.length > 1) {
+      const layout = buildScene(source).layoutResult.pos
+      if (roots.some(id => !layout.has(id))) {
+        const expanded = buildScene({ ...source, topics: source.topics.map(t => ({ ...t, collapsed: false })) }).layoutResult.pos
+        for (const id of roots) {
+          const position = expanded.get(id)
+          if (!layout.has(id) && position) layout.set(id, position)
+        }
+      }
+      positions = Object.fromEntries(roots.map(id => {
+        const p = layout.get(id)
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) throw new Error('Không xác định được vị trí nhánh')
+        return [id, { x: p.x, y: p.y }]
+      }))
+    }
+    clip = cut ? copyBranch(source, roots[0]) : copyBranches(source, roots, positions)
+    if (!clip) throw new Error('Không có nhánh hợp lệ')
+  } catch (error) {
+    st.toast('error', cut ? 'Không thể cắt nhánh' : 'Sao chép thất bại', `${String(error)}. Clipboard chưa được thay đổi.`)
+    return
+  }
   if (cut && clip.topics.some((t) => t.image && !clip.assets.some((a) => a.id === t.image?.asset_id))) {
     st.toast('error', 'Không thể cắt nhánh', 'Nhánh thiếu dữ liệu ảnh.')
     return
@@ -110,7 +130,7 @@ export function copySelection(cut = false) {
       current.setSelection([])
     }
     ;(window as unknown as { __ommClipboard?: BranchClipboard }).__ommClipboard = clip
-    current.toast('info', cut ? 'Đã cắt nhánh' : 'Đã sao chép nhánh', `${clip.topics.length} node`)
+    current.toast('info', cut ? 'Đã cắt nhánh' : 'Đã sao chép nhánh', `${roots.length} nhánh, ${clip.topics.length} node`)
     return true
   }
   const ids = new Set(clip.topics.map((t) => t.id))
@@ -125,7 +145,7 @@ export function copySelection(cut = false) {
   } else commit()
 }
 
-export function pasteFromClipboard() {
+export function pasteFromClipboard(position?: { x: number; y: number }) {
   const st = useApp.getState()
   if (!st.doc) return
   const clip = getBranchClipboard()
@@ -135,7 +155,7 @@ export function pasteFromClipboard() {
   }
   const parent = st.selection.find((id) => !!getTopic(st.doc!, id)) ?? st.doc.central_topic_id
   try {
-    st.dispatch(pasteBranch(st.doc, clip, parent), 'Dán nhánh')
+    st.dispatch(pasteBranch(st.doc, clip, parent, position), 'Dán nhánh')
   } catch (e) {
     st.toast('error', 'Dán thất bại', String(e))
   }
@@ -191,7 +211,7 @@ export function buildCatalogItems(st: AppState = useApp.getState(), trash = read
     // Chỉnh sửa
     { id: 'A10', group: 'Chỉnh sửa', column: 'left', label: 'Hoàn tác', hint: 'Ctrl+Z', disabled: !st.past.length && !hasCrosslinkDraft(st), run: () => cur().undo() },
     { id: 'A11', group: 'Chỉnh sửa', column: 'left', label: 'Làm lại', hint: 'Ctrl+Y', disabled: !st.future.length, run: () => cur().redo() },
-    { id: 'A12', group: 'Chỉnh sửa', column: 'left', label: 'Sao chép nhánh', hint: 'Ctrl+C', disabled: selectedRoots.length !== 1, run: () => copySelection(false) },
+    { id: 'A12', group: 'Chỉnh sửa', column: 'left', label: 'Sao chép nhánh', hint: 'Ctrl+C', disabled: !selectedRoots.length, run: () => copySelection(false) },
     { id: 'A13', group: 'Chỉnh sửa', column: 'left', label: 'Nhân bản nhánh', hint: 'Ctrl+D', disabled: !topicSel || isCentralSelected, run: () => cur().duplicateSelection() },
     { id: 'A14', group: 'Chỉnh sửa', column: 'left', label: 'Chọn tất cả', hint: 'Ctrl+A', disabled: !doc, run: () => { const s = cur(); if (s.doc) s.setSelection(s.doc.topics.map((t) => t.id)) } },
     { id: 'A15', group: 'Chỉnh sửa', column: 'left', label: 'Chọn cả nhánh', disabled: !topicSel, run: () => { const s = cur(); const root = s.selection[0]; if (s.doc && root && getTopic(s.doc, root)) s.setSelection([root, ...descendantsOf(s.doc, root).map((d) => d.id)]) } },
@@ -209,8 +229,7 @@ export function buildCatalogItems(st: AppState = useApp.getState(), trash = read
       run: () => {
         const s = cur()
         const id = s.selection.length === 1 ? s.selection[0] : undefined
-        const c = s.doc && id ? cmdBuilders.insertParent(s.doc, id) : null
-        if (c) s.dispatch(c, 'Chèn cha')
+        if (id) s.insertParentToSelection(id)
       },
     },
     {
@@ -220,37 +239,7 @@ export function buildCatalogItems(st: AppState = useApp.getState(), trash = read
       label: 'Chủ đề nổi (Floating)',
       disabled: !doc,
       run: () => {
-        const s = cur()
-        if (!s.doc) return
-        s.dispatch(
-          {
-            type: 'addTopic',
-            topic: {
-              id: uuid(),
-              role: 'floating',
-              parent_id: null,
-              order: 9999,
-              text: 'Chủ đề nổi',
-              collapsed: false,
-              branch_side: 'auto',
-              branch_color_seed: null,
-              style: {},
-              branch_style_override: null,
-              image: null,
-              icon: null,
-              checkbox: null,
-              url: null,
-              date: null,
-              numbering: null,
-              manual_position: null,
-              notes: null,
-            },
-            parentId: null,
-            index: null,
-            focusEditor: false,
-          },
-          'Thêm chủ đề nổi'
-        )
+        cur().addFloatingTopic()
       },
     },
 

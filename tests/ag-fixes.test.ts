@@ -5,15 +5,17 @@ import { newProjectDoc, newTopic, parseProjectJSON } from '../lib/core/types'
 import { defaultSettings, STORAGE_KEYS as K, simpleHash, pushTrash } from '../lib/storage/projects'
 import { buildImportPreview, parseOPML } from '../lib/io/importers'
 import { inspectNativeImportId } from '../lib/storage/persistence'
-import { cmdBuilders } from '../lib/core/commands'
-import { copyBranch, pasteBranch } from '../lib/core/clipboard'
+import { applyCommand, cmdBuilders } from '../lib/core/commands'
+import { copyBranch, copyBranches, pasteBranch } from '../lib/core/clipboard'
 import { resolveStyle } from '../lib/core/style'
 import { sha256Hex } from '../lib/io/images'
 import { NODE_ICONS } from '../lib/scene/icons'
+import { buildCatalogItems, copySelection, pasteFromClipboard } from '../lib/core/menuCatalog'
 import { computeLayout } from '../lib/layout/engine'
 import { buildScene, makeSizeOf, sceneToSVG, shapeBorderAnchor } from '../lib/scene/scene'
 import { exportOPML, estimatePNG, pngDimensionsFromWorld, planPdfMultipage } from '../lib/io/exporters'
 import { layoutTextBlock } from '../lib/scene/text'
+import { requestInitialTitleSelection } from '../components/CanvasView'
 
 const memory = new Map<string, string>()
 let failKey = ''
@@ -123,7 +125,16 @@ async function seed() {
     past: [],
     future: [],
     editor: null,
+    crosslinkEditor: null,
     selection: [],
+    focusRootId: null,
+    cameraBeforeFocus: null,
+    camera: { x: 0, y: 0, zoom: 1 },
+    importOpen: false,
+    exportOpen: null,
+    settingsOpen: false,
+    shortcutsOpen: false,
+    recovery: { open: false, candidates: [] },
     transitionBusy: false,
     leavePrompt: null,
     confirm: null,
@@ -135,6 +146,435 @@ async function seed() {
 }
 
 beforeEach(seed)
+
+function withTitleSelectionDOM(run: (dom: {
+  mount(): void; flush(): void; overlay(open: boolean): void; focusAvailable(ready: boolean): void; pending(): number;
+  cancel(): void; selected(): number; fullSelection(): boolean; listeners(): number; observers(): number;
+}) => void) {
+  const doc = document as unknown as Record<string, unknown>
+  const saved = ['querySelector', 'body', 'activeElement', 'addEventListener', 'removeEventListener'].map(key => [key, Object.getOwnPropertyDescriptor(doc, key)] as const)
+  const globals = ['queueMicrotask', 'MutationObserver'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const)
+  const tasks: Array<() => void> = []
+  let blocked = false, selected = 0, listeners = 0, focusAvailable = true
+  const focusEvents = new EventTarget()
+  const observers = new Set<() => void>()
+  const subscribe = app.subscribe
+  app.subscribe = listener => {
+    listeners++
+    const off = subscribe(listener)
+    return () => { listeners--; off() }
+  }
+  Object.assign(doc, { body: {}, activeElement: null, querySelector: () => blocked ? {} : null,
+    addEventListener: focusEvents.addEventListener.bind(focusEvents), removeEventListener: focusEvents.removeEventListener.bind(focusEvents) })
+  Object.assign(globalThis, {
+    queueMicrotask: (callback: () => void) => tasks.push(callback),
+    MutationObserver: class {
+      constructor(private callback: () => void) {}
+      observe() { observers.add(this.callback) }
+      disconnect() { observers.delete(this.callback) }
+    },
+  })
+  const input = {
+    isConnected: true, value: app.getState().editor!.draft, selectionStart: 0, selectionEnd: 0,
+    focus() { if (focusAvailable) { doc.activeElement = input; focusEvents.dispatchEvent(new Event('focusin')) } },
+    setSelectionRange(start: number, end: number) { selected++; this.selectionStart = start; this.selectionEnd = end },
+  } as unknown as HTMLTextAreaElement
+  let mounted = false
+  const task = requestInitialTitleSelection(() => mounted ? input : null)
+  try {
+    run({
+      mount() { mounted = true; task.retry() },
+      flush() { const work = tasks.splice(0); work.forEach(cb => cb()) },
+      overlay(open) { blocked = open; [...observers].forEach(cb => cb()) },
+      focusAvailable(ready) { focusAvailable = ready; if (ready) focusEvents.dispatchEvent(new Event('focusin')) },
+      cancel: task.cancel, pending: () => tasks.length, selected: () => selected,
+      fullSelection: () => doc.activeElement === input && input.selectionStart === 0 && input.selectionEnd === input.value.length,
+      listeners: () => listeners, observers: () => observers.size,
+    })
+  } finally {
+    task.cancel()
+    tasks.splice(0).forEach(cb => cb())
+    expect(tasks.length).toBe(0)
+    expect(listeners).toBe(0)
+    expect(observers.size).toBe(0)
+    app.subscribe = subscribe
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(doc, key, descriptor)
+      else delete doc[key]
+    }
+    for (const [key, descriptor] of globals) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    }
+  }
+}
+
+describe('New-title selection lifecycle', () => {
+  test('waits for mount, transition and overlay close, then selects exactly once and releases resources', () => {
+    app.getState().addChildToSelection('child1')
+    withTitleSelectionDOM(dom => {
+      expect(dom.pending()).toBe(0)
+      app.setState({ transitionBusy: true })
+      dom.mount()
+      dom.overlay(true)
+      app.setState({ transitionBusy: false })
+      expect(dom.observers()).toBe(1)
+      expect(dom.pending()).toBe(0)
+      dom.overlay(false)
+      app.setState({ camera: { x: 80, y: 50, zoom: 1.2 } })
+      expect(dom.pending()).toBe(1)
+      dom.flush()
+      expect(dom.selected()).toBe(1)
+      expect(dom.fullSelection()).toBe(true)
+      expect(dom.listeners()).toBe(0)
+      expect(dom.observers()).toBe(0)
+      dom.mount()
+      app.setState({ camera: { x: 90, y: 50, zoom: 1.4 } })
+      dom.flush()
+      expect(dom.selected()).toBe(1)
+    })
+  })
+
+  test.each(['draft', 'composition', 'focus', 'generation', 'project', 'session', 'selection', 'undo'] as const)('cancels permanently after %s changes, even if the old context returns', reason => {
+    app.getState().addChildToSelection('child1')
+    const initial = app.getState()
+    withTitleSelectionDOM(dom => {
+      if (reason === 'draft') app.setState({ editor: { ...initial.editor!, draft: 'Đã gõ' } })
+      if (reason === 'composition') app.getState().setEditorComposing(initial.editor!.sessionId, true)
+      if (reason === 'focus') app.setState({ focusRootId: 'child1' })
+      if (reason === 'generation') app.setState({ generation: initial.generation + 1 })
+      if (reason === 'project') app.setState({ doc: { ...initial.doc!, project_id: 'another-project' } })
+      if (reason === 'session') app.setState({ editor: { ...initial.editor!, sessionId: 'another-session' } })
+      if (reason === 'selection') app.setState({ selection: ['child2'] })
+      if (reason === 'undo') app.getState().undo()
+      app.setState({ editor: initial.editor, doc: initial.doc, generation: initial.generation, focusRootId: initial.focusRootId, selection: initial.selection })
+      dom.mount()
+      dom.flush()
+      expect(dom.pending()).toBe(0)
+      expect(dom.selected()).toBe(0)
+      expect(dom.listeners()).toBe(0)
+    })
+  })
+
+  test('explicit user cancellation invalidates queued selection and clears the overlay observer', () => {
+    app.getState().addChildToSelection('child1')
+    withTitleSelectionDOM(dom => {
+      dom.mount()
+      expect(dom.pending()).toBe(1)
+      dom.overlay(true)
+      app.setState({ camera: { x: 20, y: 0, zoom: 1 } })
+      expect(dom.observers()).toBe(1)
+      dom.cancel()
+      dom.overlay(false)
+      dom.flush()
+      expect(dom.selected()).toBe(0)
+      expect(dom.pending()).toBe(0)
+      expect(dom.observers()).toBe(0)
+      expect(dom.listeners()).toBe(0)
+    })
+  })
+
+  test('ordinary title editing does not request select-all', () => {
+    app.getState().startEdit('child1', 'title')
+    withTitleSelectionDOM(dom => {
+      dom.mount(); dom.flush()
+      expect(dom.selected()).toBe(0)
+      expect(dom.listeners()).toBe(0)
+    })
+  })
+
+  test('retries when native focus becomes available without another store mutation', () => {
+    app.getState().addChildToSelection('child1')
+    withTitleSelectionDOM(dom => {
+      dom.focusAvailable(false)
+      dom.mount(); dom.flush()
+      expect(dom.selected()).toBe(0)
+      dom.focusAvailable(true)
+      dom.flush()
+      expect(dom.fullSelection()).toBe(true)
+      expect(dom.selected()).toBe(1)
+      expect(dom.pending()).toBe(0)
+      expect(dom.listeners()).toBe(0)
+    })
+  })
+})
+
+describe('Marquee clipboard and new-node editing', () => {
+  test('Focus exits only after a successful outside-node creation and captures the resulting focus context', () => {
+    const st = app.getState(), root = st.doc!.central_topic_id
+    st.focusBranch('child1')
+    const revision = app.getState().doc!.document_revision
+    const ids = app.getState().doc!.topics.map(t => t.id)
+    app.getState().insertParentToSelection('child1')
+    const created = app.getState()
+    expect(created.focusRootId).toBeNull()
+    expect(created.cameraBeforeFocus).toBeNull()
+    expect(created.editor).toMatchObject({ selectAllOnStart: true, selectAllFocusRootId: null })
+    expect(created.doc!.topics.find(t => t.id === 'child1')?.parent_id).toBe(created.editor!.nodeId)
+    expect(created.doc!.topics.find(t => t.id === created.editor!.nodeId)?.parent_id).toBe(root)
+    expect(ids.every(id => created.doc!.topics.some(t => t.id === id))).toBe(true)
+    expect(created.doc!.document_revision).toBe(revision + 1)
+    expect(created.past.length).toBe(1)
+    created.cancelEdit(); created.undo()
+    expect(app.getState().focusRootId).toBeNull()
+    expect(app.getState().doc!.topics.find(t => t.id === 'child1')?.parent_id).toBe(root)
+  })
+
+  test('Focus stays for descendants and remains untouched when creation is rejected', () => {
+    const st = app.getState()
+    st.focusBranch('child1')
+    app.getState().addChildToSelection('child1')
+    expect(app.getState().focusRootId).toBe('child1')
+    expect(app.getState().editor).toMatchObject({ selectAllOnStart: true, selectAllFocusRootId: 'child1' })
+    app.getState().cancelEdit()
+    const before = app.getState()
+    const dispatch = before.dispatch
+    app.setState({ dispatch: () => false })
+    try {
+      app.getState().addFloatingTopic()
+      expect(app.getState().doc).toBe(before.doc)
+      expect(app.getState().focusRootId).toBe('child1')
+      expect(app.getState().camera).toBe(before.camera)
+      expect(app.getState().selection).toEqual(before.selection)
+      expect(app.getState().past).toBe(before.past)
+    } finally { app.setState({ dispatch }) }
+    app.getState().addFloatingTopic()
+    expect(app.getState().focusRootId).toBeNull()
+    expect(app.getState().editor?.selectAllFocusRootId).toBeNull()
+  })
+  test('copying selected parents and descendants replaces the old clipboard and pastes the whole forest atomically', () => {
+    const doc = app.getState().doc!
+    doc.topics.push(newTopic({ id: 'leaf1', parent_id: 'child1', text: 'Leaf 1' }))
+    doc.topics.push(newTopic({ id: 'leaf2', parent_id: 'child2', text: 'Leaf 2' }))
+    doc.crosslinks.push({ id: 'between', source: 'leaf1', target: 'leaf2', label: 'Between branches' })
+    app.setState({ selection: ['child1'], crosslinkEditor: null })
+    copySelection()
+    app.getState().setSelection(['child2', 'leaf1', 'child1'])
+    expect(buildCatalogItems().find(item => item.id === 'A12')?.disabled).toBe(false)
+    copySelection()
+    app.getState().setSelection([doc.central_topic_id])
+    const revision = app.getState().doc!.document_revision
+    const before = JSON.stringify(app.getState().doc)
+    pasteFromClipboard()
+    const pasted = app.getState().doc!
+    expect(pasted.topics.length).toBe(9)
+    expect(pasted.crosslinks.length).toBe(2)
+    expect(pasted.document_revision).toBe(revision + 1)
+    expect(app.getState().past.length).toBe(1)
+    const added = pasted.topics.slice(5)
+    expect(added.filter(t => t.parent_id === doc.central_topic_id).map(t => t.text)).toEqual(['Nhánh 1', 'Nhánh 2'])
+    expect(added.find(t => t.text === 'Leaf 1')?.parent_id).toBe(added.find(t => t.text === 'Nhánh 1')?.id)
+    expect(pasted.crosslinks[1].source).toBe(added.find(t => t.text === 'Leaf 1')?.id)
+    expect(pasted.crosslinks[1].target).toBe(added.find(t => t.text === 'Leaf 2')?.id)
+    app.getState().undo()
+    const undone = app.getState().doc!
+    expect({ ...undone, document_revision: revision, updated_at: doc.updated_at }).toEqual(JSON.parse(before))
+    app.getState().redo()
+    expect(app.getState().doc?.topics.length).toBe(9)
+  })
+
+  test('creating a child commits the prior draft and requests selection only for the new editor session', async () => {
+    app.setState({ selection: ['child1'], crosslinkEditor: null })
+    app.getState().startEdit('child1', 'title')
+    app.getState().updateDraft('Keep this draft')
+    app.getState().addChildToSelection()
+    await new Promise(resolve => setTimeout(resolve, 45))
+    const st = app.getState()
+    expect(st.doc!.topics.find(t => t.id === 'child1')?.text).toBe('Keep this draft')
+    expect(st.editor?.nodeId).not.toBe('child1')
+    expect(st.editor).toMatchObject({ field: 'title', draft: 'Chủ đề mới', selectAllOnStart: true })
+    st.cancelEdit()
+    app.getState().startEdit('child1', 'title')
+    expect(app.getState().editor?.selectAllOnStart).not.toBe(true)
+  })
+
+  test('shared images and crosslinks across collapsed branches are remapped once against a conflicting destination asset', () => {
+    const source = app.getState().doc!
+    const asset = { id: 'shared', mime: 'image/png', width: 1, height: 1, hash: 'source', data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' }
+    source.assets.push(asset)
+    source.topics[1].collapsed = true
+    source.topics[1].image = { asset_id: asset.id, fit: 'contain', placement: 'below', width_fraction: 1 }
+    source.topics[2].image = { ...source.topics[1].image }
+    source.topics.push(newTopic({ id: 'hidden', parent_id: 'child1', text: 'Hidden child' }))
+    source.crosslinks.push({ id: 'across', source: 'hidden', target: 'child2', label: 'Keep me' })
+    source.crosslinks.push({ id: 'outside', source: 'child2', target: source.central_topic_id })
+    const bytes = JSON.stringify(source)
+    const clip = copyBranches(source, ['child2', 'hidden', 'child1'])!
+    expect(clip.rootIds).toEqual(['child1', 'child2'])
+    expect(clip.topics.length).toBe(3)
+    expect(clip.assets.length).toBe(1)
+    expect(clip.crosslinks?.map(c => c.id)).toEqual(['across'])
+    const destination = newProjectDoc('Destination')
+    destination.assets.push({ ...asset, hash: 'different', data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6qEAAAAASUVORK5CYII=' })
+    const before = JSON.stringify(destination)
+    expect(applyCommand(destination, pasteBranch(destination, clip, destination.central_topic_id)).ok).toBe(true)
+    const copied = destination.topics.slice(1)
+    const imageId = copied.find(t => t.id !== 'child1' && t.image)?.image?.asset_id
+    expect(imageId).not.toBe(asset.id)
+    expect(copied.filter(t => t.image).map(t => t.image!.asset_id)).toEqual([imageId!, imageId!])
+    expect(destination.assets.length).toBe(2)
+    expect(destination.assets.find(a => a.id === imageId)?.data_url).toBe(asset.data_url)
+    expect(copied.find(t => t.text === 'Nhánh 1')?.collapsed).toBe(true)
+    expect(destination.crosslinks[0].source).toBe(copied.find(t => t.text === 'Hidden child')?.id)
+    expect(destination.crosslinks[0].target).toBe(copied.find(t => t.text === 'Nhánh 2')?.id)
+    expect(parseProjectJSON(JSON.stringify(destination)).doc.topics.length).toBe(4)
+    expect(JSON.stringify(source)).toBe(bytes)
+    expect(JSON.stringify(destination)).not.toBe(before)
+  })
+
+  test('manual paste translates all roots and bends with one delta, including roots resolved from automatic layout', () => {
+    const source = app.getState().doc!
+    source.crosslinks.push({ id: 'bend', source: 'child1', target: 'child2', waypoints: [{ x: 40, y: 70 }] })
+    const positions = { child1: { x: 10, y: 20 }, child2: { x: 10, y: 160 } }
+    const clip = copyBranches(source, ['child2', 'child1'], positions)!
+    for (const kind of ['freeform', 'concept'] as const) {
+      const destination = newProjectDoc('Manual')
+      destination.layout.kind = kind
+      expect(applyCommand(destination, pasteBranch(destination, clip, destination.central_topic_id, { x: 110, y: 220 })).ok).toBe(true)
+      expect(destination.topics.slice(1).map(t => t.manual_position)).toEqual([{ x: 110, y: 220 }, { x: 110, y: 360 }])
+      expect(destination.crosslinks[0].waypoints).toEqual([{ x: 140, y: 270 }])
+      expect(() => pasteBranch(destination, { ...clip, rootPositions: undefined }, destination.central_topic_id)).toThrow(/tọa độ/)
+    }
+    expect(source.topics.every(t => t.manual_position === null)).toBe(true)
+  })
+
+  test('invalid copy keeps the previous clipboard and invalid paste never changes document or history', () => {
+    app.setState({ selection: ['child1'], crosslinkEditor: null })
+    copySelection()
+    const oldClip = (window as unknown as { __ommClipboard: unknown }).__ommClipboard
+    app.getState().doc!.topics[2].image = { asset_id: 'missing', fit: 'contain', placement: 'below', width_fraction: 1 }
+    app.getState().setSelection(['child1', 'child2'])
+    copySelection()
+    expect((window as unknown as { __ommClipboard: unknown }).__ommClipboard).toBe(oldClip)
+    expect(app.getState().toasts.at(-1)?.detail).toContain('Clipboard chưa được thay đổi')
+    const source = app.getState().doc!
+    source.topics[2].image = null
+    const clip = copyBranches(source, ['child1', 'child2'])!
+    const before = JSON.stringify(source), past = app.getState().past, future = app.getState().future
+    const invalid = [
+      { ...clip, rootIds: [] },
+      { ...clip, rootIds: ['child1', 'missing'] },
+      { ...clip, topics: [...clip.topics, clip.topics[0]] },
+      { ...clip, crosslinks: [{ id: 'bad', source: 'child1', target: 'missing' }] },
+      { ...clip, topics: clip.topics.map(t => t.id === 'child2' ? { ...t, image: { asset_id: 'missing' } } : t) },
+    ]
+    for (const payload of invalid) {
+      ;(window as unknown as { __ommClipboard: unknown }).__ommClipboard = payload
+      pasteFromClipboard()
+      expect(JSON.stringify(app.getState().doc)).toBe(before)
+      expect(app.getState().past).toBe(past)
+      expect(app.getState().future).toBe(future)
+    }
+    const command = pasteBranch(source, clip, source.central_topic_id)
+    if (command.type !== 'composite') throw Error('Expected atomic forest')
+    command.commands.push({ type: 'addCrosslink', crosslink: { id: 'invalid-last-command', source: 'missing', target: source.central_topic_id } })
+    expect(app.getState().dispatch(command, 'Rejected forest')).toBe(false)
+    expect(JSON.stringify(app.getState().doc)).toBe(before)
+    expect(app.getState().past).toBe(past)
+  })
+
+  test('new nodes are not created when IME or a refused commit blocks the existing editor', () => {
+    app.setState({ selection: ['child1'], crosslinkEditor: null })
+    app.getState().startEdit('child1', 'title')
+    const session = app.getState().editor!.sessionId
+    app.getState().updateDraft('Đang nhập')
+    app.getState().setEditorComposing(session, true)
+    const before = app.getState().doc, past = app.getState().past
+    app.getState().addChildToSelection()
+    app.getState().addSiblingToSelection()
+    app.getState().insertParentToSelection('child1')
+    app.getState().addFloatingTopic({ x: 20, y: 40 })
+    expect(app.getState().doc).toBe(before)
+    expect(app.getState().past).toBe(past)
+    expect(app.getState().editor?.sessionId).toBe(session)
+    app.getState().setEditorComposing(session, false)
+    const commit = app.getState().commitEdit
+    app.setState({ commitEdit: () => false })
+    try {
+      app.getState().addChildToSelection('child2')
+      app.getState().addSiblingToSelection(false, 'child2')
+      expect(app.getState().doc).toBe(before)
+      expect(app.getState().selection).toEqual(['child1'])
+      expect(app.getState().editor?.draft).toBe('Đang nhập')
+    } finally { app.setState({ commitEdit: commit }) }
+  })
+
+  test('copy resolves missing root positions without changing visible roots or the collapsed source', () => {
+    const doc = app.getState().doc!
+    doc.layout.kind = 'logic'
+    doc.topics[1].collapsed = true
+    doc.topics.push(newTopic({ id: 'hidden-root', parent_id: 'child1', text: 'Hidden root' }))
+    const visible = buildScene(doc).layoutResult.pos.get('child2')!
+    const raw = JSON.stringify(doc)
+    app.setState({ selection: ['child2', 'hidden-root'], crosslinkEditor: null })
+    copySelection()
+    const clip = (window as unknown as { __ommClipboard: ReturnType<typeof copyBranches> }).__ommClipboard!
+    expect(clip.rootIds).toEqual(['hidden-root', 'child2'])
+    expect(clip.rootPositions?.child2).toEqual({ x: visible.x, y: visible.y })
+    expect(Number.isFinite(clip.rootPositions?.['hidden-root'].x)).toBe(true)
+    expect(JSON.stringify(app.getState().doc)).toBe(raw)
+  })
+
+  test('forest paste respects depth guards and conflict without changing history or stored bytes', () => {
+    const doc = app.getState().doc!
+    const clip = copyBranches(doc, ['child1', 'child2'])!
+    let parent = doc.central_topic_id
+    for (let level = 1; level <= 300; level++) {
+      const id = 'deep-' + level
+      doc.topics.push(newTopic({ id, parent_id: parent, text: id }))
+      parent = id
+    }
+    app.setState({ selection: [parent], crosslinkEditor: null })
+    const before = JSON.stringify(doc), history = app.getState().past
+    ;(window as unknown as { __ommClipboard: unknown }).__ommClipboard = clip
+    pasteFromClipboard()
+    expect(JSON.stringify(app.getState().doc)).toBe(before)
+    expect(app.getState().past).toBe(history)
+    app.setState({ saveStatus: 'conflict', selection: [doc.central_topic_id] })
+    pasteFromClipboard()
+    expect(JSON.stringify(app.getState().doc)).toBe(before)
+    expect(app.getState().past).toBe(history)
+    expect(memory.get(K.project(doc.project_id))).toBe(app.getState().persistedRaw!)
+  })
+
+  test('single-root Cut and legacy clipboard keep their existing paste and Undo behavior', () => {
+    const doc = app.getState().doc!
+    const legacy = copyBranch(doc, 'child1')!
+    expect(legacy.rootIds).toBeUndefined()
+    expect(pasteBranch(doc, legacy, doc.central_topic_id).type).toBe('addSubtree')
+    app.setState({ selection: ['child1'], crosslinkEditor: null })
+    copySelection(true)
+    expect(app.getState().doc!.topics.some(t => t.id === 'child1')).toBe(false)
+    app.getState().setSelection([doc.central_topic_id])
+    pasteFromClipboard()
+    expect(app.getState().doc!.topics.filter(t => t.text === 'Nhánh 1').length).toBe(1)
+    expect(app.getState().past.length).toBe(2)
+    app.getState().undo()
+    expect(app.getState().doc!.topics.some(t => t.text === 'Nhánh 1')).toBe(false)
+    app.getState().undo()
+    expect(app.getState().doc!.topics.find(t => t.id === 'child1')?.text).toBe('Nhánh 1')
+  })
+
+  test('parent and floating creation use the same new-title session while keeping hierarchy and coordinates', () => {
+    app.setState({ selection: ['child1'], crosslinkEditor: null })
+    app.getState().insertParentToSelection('child1')
+    const parent = app.getState().editor!
+    expect(parent.selectAllOnStart).toBe(true)
+    expect(app.getState().doc!.topics.find(t => t.id === 'child1')?.parent_id).toBe(parent.nodeId)
+    app.getState().updateDraft('New parent')
+    app.getState().addFloatingTopic({ x: 90, y: 120 })
+    const floating = app.getState().editor!
+    expect(floating.selectAllOnStart).toBe(true)
+    expect(floating.sessionId).not.toBe(parent.sessionId)
+    expect(app.getState().doc!.topics.find(t => t.id === parent.nodeId)?.text).toBe('New parent')
+    expect(app.getState().doc!.topics.find(t => t.id === floating.nodeId)).toMatchObject({ role: 'floating', parent_id: null, manual_position: { x: 90, y: 120 } })
+    app.getState().cancelEdit()
+    const count = app.getState().doc!.topics.length
+    app.getState().undo()
+    expect(app.getState().doc!.topics.length).toBe(count - 1)
+    expect(app.getState().editor).toBeNull()
+  })
+})
 
 describe('AG Batch A: data, import, commands, style & UTF-8 history', () => {
   test('AG-01 native open blocks collision across active, inactive, trash, equal-rev diff, and isolates retry by taskId', async () => {

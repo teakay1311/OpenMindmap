@@ -73,7 +73,10 @@ function setupBrowserGlobals(storage: StorageLike) {
     addEventListener() {},
     removeEventListener() {},
     dispatchEvent() { return true },
-    createElement: () => ({ style: {}, click() {}, remove() {}, setAttribute() {} }),
+    createElement: () => ({ style: {}, click() {}, remove() {}, setAttribute() {}, getContext: () => ({
+      font: '', textAlign: '', textBaseline: '', save() {}, restore() {},
+      measureText: (text: string) => ({ width: text.length * 8, actualBoundingBoxAscent: 9, actualBoundingBoxDescent: 3, actualBoundingBoxLeft: 0, actualBoundingBoxRight: text.length * 8 }),
+    }) }),
   }
   Object.defineProperty(globalThis, 'window', { value: winObj, writable: true, configurable: true })
   Object.defineProperty(globalThis, 'document', { value: docObj, writable: true, configurable: true })
@@ -116,6 +119,26 @@ describe('macOS Menu Catalog & Bridge Guards', () => {
       leavePrompt: null,
       registry: [],
     })
+  })
+
+  it('native Copy accepts multiple roots while Cut stays single-root and Paste dispatches one forest', () => {
+    const doc = newProjectDoc('Native forest')
+    doc.topics.push(newTopic({ id: 'alpha', parent_id: doc.central_topic_id, order: 0, text: 'Alpha' }))
+    doc.topics.push(newTopic({ id: 'beta', parent_id: doc.central_topic_id, order: 1, text: 'Beta' }))
+    useApp.setState({ doc, generation: 22, selection: ['beta', 'alpha'], saveStatus: 'clean', settings: { ...defaultSettings(), autosaveEnabled: false } })
+    const unmount = mountNativeBridge()
+    try {
+      const bridge = (window as unknown as { __ommBridge: NonNullable<Window['__ommBridge']> }).__ommBridge
+      expect(bridge.getState().commands.A12.enabled).toBe(true)
+      expect(bridge.getState().commands.EDIT_CUT.enabled).toBe(false)
+      expect(bridge.executeCommand({ commandId: 'A12', requestId: 'forest-copy', expectedProjectGeneration: 22 }).handled).toBe(true)
+      expect(bridge.getState().commands.EDIT_PASTE.enabled).toBe(true)
+      useApp.getState().setSelection([doc.central_topic_id])
+      expect(bridge.executeCommand({ commandId: 'EDIT_PASTE', requestId: 'forest-paste', expectedProjectGeneration: 22 }).handled).toBe(true)
+      expect(useApp.getState().doc?.topics.length).toBe(5)
+      expect(useApp.getState().past.length).toBe(1)
+      expect(useApp.getState().editor).toBeNull()
+    } finally { unmount() }
   })
 
   it('builds A01-A43 predicates, caps recent projects to 8, and deduplicates requestId', async () => {

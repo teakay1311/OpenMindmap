@@ -11,7 +11,7 @@ import {
   ProjectDocV3, Topic, newProjectDoc, getTheme, uuid, newTopic, LayoutKind, defaultLayout, isManualLayout, assertUniqueTopicIds, assertValidImportedProject, LIMITS, topicDepths,
 } from './core/types'
 import { Command, applyCommand, deletionIds, cmdBuilders, makeChildTopic } from './core/commands'
-import { getTopic, descendantsOf, childrenOf, subtreeSize } from './core/tree'
+import { getTopic, descendantsOf, childrenOf, subtreeSize, isDescendantOrSelf } from './core/tree'
 import {
   AppSettings, loadSettings, saveSettings, defaultSettings, normalizeSettings,
   loadRegistry, assertRegistryTarget, registryContainsId, rawRegistryEntry, removeMeta, loadProject, readStoredProject, restoredProjectMetadata, upsertMeta, saveProjectAtomic, matchesTrashSource, inspectTrashRestore, isValidTrashItem, trashCandidate, purgeVerifiedTrashItem, removeVerifiedTrashItem,
@@ -33,7 +33,7 @@ let _camSaveTimer: ReturnType<typeof setTimeout> | null = null
 let _flushCamera: (() => Promise<boolean>) | undefined
 
 export interface Toast { id: string; severity: 'info' | 'warn' | 'error' | 'success'; text: string; detail?: string }
-export interface EditorState { sessionId: string; nodeId: string; field: 'title' | 'notes'; draft: string; baseText: string }
+export interface EditorState { sessionId: string; nodeId: string; field: 'title' | 'notes'; draft: string; baseText: string; selectAllOnStart?: boolean; selectAllFocusRootId?: string | null; composing?: boolean }
 interface CrosslinkEditorState { sessionId: string; projectId: string; generation: number; linkId: string; base: string; text: string; composing: boolean }
 export interface ExportDialogState {
   open: true
@@ -151,7 +151,8 @@ export interface AppState {
   setSettings: (patch: Partial<AppSettings>) => Promise<boolean>
   resetSettingsGroup: (group: 'general' | 'map' | 'canvas' | 'storage') => void
   /* editor + draft journal */
-  startEdit: (nodeId: string, field: 'title' | 'notes') => void
+  startEdit: (nodeId: string, field: 'title' | 'notes', options?: { selectAllOnStart?: boolean }) => void
+  setEditorComposing: (sessionId: string, composing: boolean) => void
   updateDraft: (text: string) => void
   commitEdit: () => boolean
   cancelEdit: () => void
@@ -175,8 +176,10 @@ export interface AppState {
   /* helpers */
   applyLayoutKind: (kind: LayoutKind) => void
   addNode: (parentId: string | null, text?: string, opts?: { index?: number | null; focus?: boolean }) => string | null
-  addChildToSelection: () => void
-  addSiblingToSelection: (before?: boolean) => void
+  addChildToSelection: (parentId?: string) => void
+  addSiblingToSelection: (before?: boolean, referenceId?: string) => void
+  insertParentToSelection: (nodeId: string) => void
+  addFloatingTopic: (position?: { x: number; y: number }) => void
   deleteSelection: () => void
   duplicateSelection: () => void
 }
@@ -965,7 +968,7 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   /* ---------------- editor + draft journal (17.3) ---------------- */
-  startEdit: (nodeId, field) => {
+  startEdit: (nodeId, field, options) => {
     const st = get()
     const t = st.doc && getTopic(st.doc, nodeId)
     if (!t || st.transitionBusy || st.leavePrompt || st.saveStatus === 'conflict') return
@@ -973,7 +976,12 @@ export const useApp = create<AppState>((set, get) => ({
     if (st.editor && !st.commitEdit()) return
     const current = getTopic(get().doc!, nodeId)!
     const baseText = field === 'title' ? current.text : (current.notes ?? '')
-    set({ editor: { sessionId: uuid(), nodeId, field, draft: baseText, baseText } })
+    set({ editor: { sessionId: uuid(), nodeId, field, draft: baseText, baseText,
+      ...(field === 'title' && options?.selectAllOnStart ? { selectAllOnStart: true, selectAllFocusRootId: get().focusRootId } : {}) } })
+  },
+  setEditorComposing: (sessionId, composing) => {
+    const editor = get().editor
+    if (editor?.sessionId === sessionId) set({ editor: { ...editor, composing } })
   },
   updateDraft: (text) => {
     const st = get()
@@ -984,6 +992,7 @@ export const useApp = create<AppState>((set, get) => ({
   commitEdit: () => {
     const st = get()
     if (!st.editor) return true
+    if (st.editor.composing) return false
     if (!st.doc) return false
     const { sessionId, nodeId, field, draft, baseText } = st.editor
     const t = getTopic(st.doc, nodeId)
@@ -1177,35 +1186,35 @@ export const useApp = create<AppState>((set, get) => ({
     const cmd = cmdBuilders.addChild(st.doc, target, text ?? 'Chủ đề mới', opts?.index ?? null)
     return cmd.type === 'addTopic' && st.dispatch(cmd, 'Thêm chủ đề') ? cmd.topic.id : null
   },
-  addChildToSelection: () => {
-    const st = get()
-    if (!st.doc) return
-    const target = st.selection.find(id => getTopic(st.doc!, id)) ?? st.doc.central_topic_id
-    const id = get().addNode(target)
-    if (id) {
-      set({ selection: [id] })
-      setTimeout(() => get().startEdit(id, 'title'), 30)
-    }
+  addChildToSelection: (parentId) => {
+    createManualTopic(doc => {
+      if (parentId && !getTopic(doc, parentId)) return null
+      const target = parentId ?? get().selection.find(id => getTopic(doc, id)) ?? doc.central_topic_id
+      const command = cmdBuilders.addChild(doc, target)
+      return command.type === 'addTopic' ? { command, nodeId: command.topic.id } : null
+    }, 'Thêm chủ đề')
   },
-  addSiblingToSelection: (before) => {
-    const st = get()
-    if (!st.doc || !st.selection[0]) { get().addChildToSelection(); return }
-    const refId = st.selection.find(id => getTopic(st.doc!, id))
-    if (!refId) { st.addChildToSelection(); return }
-    const cmd = cmdBuilders.addSibling(st.doc, refId, before)
-    if (cmd && cmd.type === 'addTopic') {
-      if (st.dispatch(cmd, 'Thêm chủ đề ngang hàng')) {
-        // cmd.topic.id là ID của node mới (đã có trong doc sau dispatch).
-        // Cách này hoạt động cho cả trường hợp ref=central (addSibling trả addChild)
-        // lẫn ref=normal (addSibling trả addTopic với parentId=ref.parent_id).
-        const newId = cmd.topic.id
-        const fresh = get().doc!
-        if (getTopic(fresh, newId)) {
-          set({ selection: [newId] })
-          setTimeout(() => get().startEdit(newId, 'title'), 30)
-        }
-      }
-    }
+  addSiblingToSelection: (before, referenceId) => {
+    createManualTopic(doc => {
+      if (referenceId && !getTopic(doc, referenceId)) return null
+      const ref = referenceId ?? get().selection.find(id => getTopic(doc, id))
+      const command = ref ? cmdBuilders.addSibling(doc, ref, before) : cmdBuilders.addChild(doc, doc.central_topic_id)
+      return command?.type === 'addTopic' ? { command, nodeId: command.topic.id } : null
+    }, 'Thêm chủ đề ngang hàng')
+  },
+  insertParentToSelection: (nodeId) => {
+    createManualTopic(doc => {
+      const command = cmdBuilders.insertParent(doc, nodeId)
+      const first = command?.type === 'composite' ? command.commands[0] : null
+      return first?.type === 'addTopic' ? { command: command!, nodeId: first.topic.id } : null
+    }, 'Chèn cha')
+  },
+  addFloatingTopic: (position) => {
+    createManualTopic(doc => {
+      const topic = makeChildTopic(doc, null, 'Chủ đề nổi')
+      topic.manual_position = position ? { ...position } : null
+      return { command: { type: 'addTopic', topic, parentId: null, index: null, focusEditor: false }, nodeId: topic.id }
+    }, 'Thêm chủ đề nổi')
   },
   deleteSelection: () => {
     const st = get()
@@ -1249,6 +1258,26 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
 }))
+
+function createManualTopic(build: (doc: ProjectDocV3) => { command: Command; nodeId: string } | null, label: string): void {
+  const before = useApp.getState()
+  const blocked = (st: AppState) => !st.doc || st.transitionBusy || st.leavePrompt || st.saveStatus === 'conflict'
+    || st.confirm || st.importOpen || st.exportOpen || st.settingsOpen || st.shortcutsOpen || st.recovery.open
+    || (typeof document !== 'undefined' && document.querySelector?.('[role="dialog"][aria-modal="true"]'))
+  if (blocked(before)) return
+  if (before.editor?.composing || before.crosslinkEditor?.composing) { before.toast('warn', finishCompositionMessage); return }
+  if (!before.commitEdit() || !useApp.getState().commitCrosslinkEdit()) return
+  const current = useApp.getState()
+  if (blocked(current) || current.generation !== before.generation || current.doc?.project_id !== before.doc?.project_id || current.editor) return
+  const created = build(current.doc!)
+  if (!created || !current.dispatch(created.command, label)) return
+  const next = useApp.getState()
+  if (next.generation !== current.generation || next.doc?.project_id !== current.doc?.project_id
+    || next.editor || !next.doc || !getTopic(next.doc, created.nodeId)) return
+  if (next.focusRootId && !isDescendantOrSelf(next.doc, next.focusRootId, created.nodeId)) next.exitFocus()
+  useApp.setState({ selection: [created.nodeId] })
+  next.startEdit(created.nodeId, 'title', { selectAllOnStart: true })
+}
 
 let activeSave: { generation: number; raw: string; promise: Promise<SaveResult> } | null = null
 const ownedCommittedJournals = new Map<string, { raw: string; generation: number; epoch?: string }>()

@@ -7,7 +7,7 @@
  * ============================================================ */
 'use client'
 import { readImage } from '../lib/io/images'
-import { BranchClipboard, pasteBranch } from '../lib/core/clipboard'
+import { getBranchClipboard, pasteFromClipboard } from '../lib/core/menuCatalog'
 
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { placeOverlay } from '../lib/scene/overlay'
@@ -22,6 +22,73 @@ import { NODE_ICONS } from '../lib/scene/icons'
 import { PlusIcon, UploadIcon, CheckCircleIcon, AlertTriangleIcon, XCircleIcon, InfoCircleIcon, CloseIcon } from './ui-icons'
 
 type Pt = { x: number; y: number }
+
+// A new title may mount after its editor session (Focus/layout/overlays).
+// Retry on those events, never on a polling timer or after the user starts editing.
+export function requestInitialTitleSelection(getInput: () => HTMLTextAreaElement | null) {
+  const initial = useApp.getState(), editor = initial.editor
+  let finished = !editor?.selectAllOnStart || editor.field !== 'title'
+  let queued = false
+  let observer: MutationObserver | null = null
+  let unsubscribe: (() => void) | undefined
+  const focusRootId = editor?.selectAllFocusRootId === undefined ? initial.focusRootId : editor.selectAllFocusRootId
+  const cancel = () => {
+    finished = true
+    observer?.disconnect()
+    observer = null
+    unsubscribe?.()
+    unsubscribe = undefined
+    window.removeEventListener('focus', retry)
+    document.removeEventListener('focusin', retry)
+  }
+  const readyInput = () => {
+    if (finished || !editor) return null
+    const st = useApp.getState(), current = st.editor
+    if (st.generation !== initial.generation || st.doc?.project_id !== initial.doc?.project_id
+      || current?.sessionId !== editor.sessionId || current.nodeId !== editor.nodeId || current.field !== 'title'
+      || current.draft !== current.baseText || current.composing || st.focusRootId !== focusRootId
+      || !st.selection.includes(editor.nodeId) || !st.doc?.topics.some(t => t.id === editor.nodeId)) {
+      cancel()
+      return null
+    }
+    if (st.transitionBusy || st.leavePrompt || st.saveStatus === 'conflict' || st.confirm
+      || st.importOpen || st.exportOpen || st.settingsOpen || st.shortcutsOpen || st.recovery.open) return null
+    if (document.querySelector('[role="dialog"], [role="menu"]')) {
+      if (!observer) {
+        observer = new MutationObserver(retry)
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['role', 'aria-modal'] })
+      }
+      return null
+    }
+    observer?.disconnect()
+    observer = null
+    const input = getInput()
+    return input?.isConnected ? input : null
+  }
+  function retry() {
+    if (!readyInput() || queued) return
+    queued = true
+    // WebKit can defer animation frames after a native menu. A microtask waits
+    // for the DOM commit without depending on the window's rendering clock.
+    queueMicrotask(() => {
+      try {
+        const input = readyInput()
+        if (!input) return
+        input.focus({ preventScroll: true })
+        if (readyInput() !== input || document.activeElement !== input) return
+        input.setSelectionRange(0, input.value.length)
+        if (input.selectionStart === 0 && input.selectionEnd === input.value.length) cancel()
+      } finally { queued = false }
+    })
+  }
+  if (!finished) {
+    unsubscribe = useApp.subscribe(retry)
+    window.addEventListener('focus', retry)
+    document.addEventListener('focusin', retry)
+    retry()
+  }
+  return { retry, cancel }
+}
 
 type ChevronSide = 'right' | 'left' | 'top' | 'bottom'
 interface ChevronPlacement {
@@ -262,6 +329,11 @@ export function CanvasView() {
   const sizeRef = useRef(size)
   sizeRef.current = size
   const titleEditorRef = useRef<HTMLTextAreaElement>(null)
+  const titleSelectionTask = useRef<ReturnType<typeof requestInitialTitleSelection> | null>(null)
+  const bindTitleEditor = useCallback((input: HTMLTextAreaElement | null) => {
+    titleEditorRef.current = input
+    titleSelectionTask.current?.retry()
+  }, [])
   const [fontReadyTick, setFontReadyTick] = useState(0)
   const [editorRect, setEditorRect] = useState<{ key: string; left: number; top: number; w: number; h: number } | null>(null)
   const editorSessionRef = useRef<{ key: string; prevW: number; lastRect: { key: string; left: number; top: number; w: number; h: number } | null }>({ key: '', prevW: 0, lastRect: null })
@@ -367,13 +439,14 @@ export function CanvasView() {
     return set
   }, [doc, focusRootId])
 
+  const newTitleRevealId = editor?.field === 'title' && editor.selectAllOnStart ? editor.nodeId : null
   const scene: Scene | null = useMemo(() => {
     if (!doc || typeof document === 'undefined') return null
     try {
-      if (!revealId && !focusRootId) return buildScene(doc, { includeDrawings: true })
+      if (!revealId && !focusRootId && !newTitleRevealId) return buildScene(doc, { includeDrawings: true })
       const ancestors = new Set<string>()
       const topics = new Map(doc.topics.map(topic => [topic.id, topic]))
-      for (const seed of [revealId, focusRootId]) {
+      for (const seed of [revealId, focusRootId, newTitleRevealId]) {
         let id = seed ? topics.get(seed)?.parent_id : null
         while (id && !ancestors.has(id)) {
           ancestors.add(id)
@@ -385,7 +458,7 @@ export function CanvasView() {
       console.error('layout error', e)
       return null
     }
-  }, [doc, revealId, focusRootId])
+  }, [doc, revealId, focusRootId, newTitleRevealId])
 
   const scene2: Scene | null = useMemo(() => {
     // scene đã lọc focus + sắp z-order ổn định
@@ -443,7 +516,7 @@ export function CanvasView() {
     }
   }, [camera, size])
 
-  const titleSessionKey = editor?.field === 'title' && doc ? `${generation}:${editor.nodeId}:title` : ''
+  const titleSessionKey = editor?.field === 'title' && doc ? `${generation}:${editor.sessionId}:${editor.nodeId}:title` : ''
   useEffect(() => {
     if (!titleSessionKey) {
       editorSessionRef.current = { key: '', prevW: 0, lastRect: null }
@@ -452,8 +525,18 @@ export function CanvasView() {
     let alive = true
     void document.fonts?.ready?.then(() => { if (alive) setFontReadyTick((v) => v + 1) })
     const el = titleEditorRef.current
-    if (el && document.activeElement !== el) el.focus()
+    compositionRef.current = false
+    if (!editor?.selectAllOnStart) {
+      if (el && document.activeElement !== el) el.focus()
+      return () => { alive = false }
+    }
     return () => { alive = false }
+    // Draft, zoom and font changes must not select text a second time.
+  }, [titleSessionKey])
+  useEffect(() => {
+    const task = requestInitialTitleSelection(() => titleEditorRef.current)
+    titleSelectionTask.current = task
+    return () => { task.cancel(); titleSelectionTask.current = null }
   }, [titleSessionKey])
   useLayoutEffect(() => {
     if (!titleSessionKey || !editor || editor.field !== 'title' || !doc || !scene2) return
@@ -1376,15 +1459,15 @@ export function CanvasView() {
     const canPromote = !isCentral && !!cmdBuildersPromote(id)
     return [
       { menuId: 'N01', group: 'Sửa và thêm', label: 'Sửa tiêu đề', hint: 'F2', onClick: () => startEdit(id, 'title') },
-      { menuId: 'N02', group: 'Sửa và thêm', label: 'Thêm con', hint: 'Tab', onClick: () => { useApp.setState({ selection: [id] }); useApp.getState().addChildToSelection() } },
+      { menuId: 'N02', group: 'Sửa và thêm', label: 'Thêm con', hint: 'Tab', onClick: () => useApp.getState().addChildToSelection(id) },
       {
         menuId: 'N03',
         group: 'Sửa và thêm',
         label: isCentral ? 'Thêm nhánh chính' : 'Thêm ngang hàng',
         hint: 'Enter',
-        onClick: () => { useApp.setState({ selection: [id] }); useApp.getState().addSiblingToSelection(false) },
+        onClick: () => useApp.getState().addSiblingToSelection(false, id),
       },
-      { menuId: 'N04', group: 'Sửa và thêm', label: 'Chèn cha', disabled: !singleSelected || isCentral || !t.parent_id, disabledReason: isCentral ? 'Không thể chèn cha cho chủ đề trung tâm' : !t.parent_id ? 'Chủ đề nổi chưa có cha' : 'Chỉ áp dụng khi chọn một node', onClick: () => { const c = cmdBuildersInsertParent(id); if (c) dispatch(c, 'Chèn cha') } },
+      { menuId: 'N04', group: 'Sửa và thêm', label: 'Chèn cha', disabled: !singleSelected || isCentral || !t.parent_id, disabledReason: isCentral ? 'Không thể chèn cha cho chủ đề trung tâm' : !t.parent_id ? 'Chủ đề nổi chưa có cha' : 'Chỉ áp dụng khi chọn một node', onClick: () => useApp.getState().insertParentToSelection(id) },
 
       { sep: true, label: '' },
       { menuId: 'N05', group: 'Thuộc tính', label: 'Nội dung node…', onClick: () => useApp.getState().setInspector(true, 'content') },
@@ -1449,8 +1532,7 @@ export function CanvasView() {
     return [
       ...(freeform && st.doc ? [
         { label: 'Thêm chủ đề nổi tại đây', onClick: () => {
-          const t = { ...newTopicLite('Chủ đề nổi'), manual_position: { x: w.x, y: w.y } }
-          dispatch({ type: 'addTopic', topic: t, parentId: null, index: null, focusEditor: false }, 'Thêm chủ đề nổi')
+          useApp.getState().addFloatingTopic(w)
         } },
       ] : []),
       { label: 'Thêm chủ đề con (Tab)', onClick: () => useApp.getState().addChildToSelection() },
@@ -1472,17 +1554,8 @@ export function CanvasView() {
    * Dùng chung 1 nguồn với AppShell: window.__ommClipboard (do copySelection/cut ghi).
    * (Bản cũ đọc (useApp)._clipboard — không bao giờ được ghi nên mục Dán nhánh
    *   trong menu chuột phải luôn disabled.) */
-  const hasClipboard = () => !!(window as unknown as { __ommClipboard?: unknown }).__ommClipboard
-  const readClipboard = () => (window as unknown as { __ommClipboard?: BranchClipboard | null }).__ommClipboard ?? null
-
-  const pasteClipboard = (w?: Pt) => {
-    const st = useApp.getState()
-    const clipboard = readClipboard()
-    if (!st.doc || !clipboard) return
-    const parent = st.selection.find(id => !!getTopic(st.doc!, id)) ?? st.doc.central_topic_id
-    try { dispatch(pasteBranch(st.doc, clipboard, parent, w), 'Dán nhánh') }
-    catch (e) { st.toast('error', 'Dán thất bại', String(e)) }
-  }
+  const hasClipboard = () => !!getBranchClipboard()
+  const pasteClipboard = (w?: Pt) => pasteFromClipboard(w)
 
   /* ---------- phím tắt trong canvas ---------- */
   useEffect(() => {
@@ -1548,8 +1621,7 @@ export function CanvasView() {
         const n = hitNode(w)
         if (n) startEdit(n.id, 'title')
         else if (isManualLayout(doc?.layout.kind)) {
-          const t = { ...newTopicLite('Chủ đề nổi'), manual_position: { x: w.x, y: w.y } }
-          dispatch({ type: 'addTopic', topic: t, parentId: null, index: null, focusEditor: false }, 'Thêm chủ đề nổi')
+          useApp.getState().addFloatingTopic(w)
         }
       }}
       onDragOver={(e) => e.preventDefault()}
@@ -1767,14 +1839,16 @@ export function CanvasView() {
               }
         return (
           <textarea
-            ref={titleEditorRef}
+            ref={bindTitleEditor}
             autoFocus
             value={editor.draft}
             aria-label="Sửa tiêu đề node"
-            onChange={(e) => useApp.getState().updateDraft(e.target.value)}
-            onCompositionStart={() => { compositionRef.current = true }}
-            onCompositionEnd={() => { compositionRef.current = false }}
+            onChange={(e) => { titleSelectionTask.current?.cancel(); useApp.getState().updateDraft(e.target.value) }}
+            onCompositionStart={() => { titleSelectionTask.current?.cancel(); compositionRef.current = true; useApp.getState().setEditorComposing(editor.sessionId, true) }}
+            onCompositionEnd={() => { compositionRef.current = false; useApp.getState().setEditorComposing(editor.sessionId, false) }}
+            onPointerDown={() => titleSelectionTask.current?.cancel()}
             onKeyDown={(e) => {
+              titleSelectionTask.current?.cancel()
               if (compositionRef.current || e.nativeEvent.isComposing) return
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
@@ -2547,22 +2621,10 @@ function breadcrumb(doc: NonNullable<ReturnType<typeof useApp.getState>['doc']>,
   }
   return ['Toàn sơ đồ', ...parts].join(' › ')
 }
-function newTopicLite(text: string): Topic {
-  return {
-    id: uuid(), role: 'floating', parent_id: null, order: 9999, text,
-    collapsed: false, branch_side: 'auto', branch_color_seed: null, style: {},
-    branch_style_override: null, image: null, icon: null, checkbox: null, url: null,
-    date: null, numbering: null, manual_position: null, notes: null,
-  }
-}
 type Command2 = { type: 'addSubtree'; topics: Topic[]; rootParentId: string; rootIndex: number | null; focusEditor: boolean }
 
 /* command builders địa phương (wrap cmdBuilders với store) */
 import { cmdBuilders } from '../lib/core/commands'
-function cmdBuildersInsertParent(id: string) {
-  const st = useApp.getState()
-  return st.doc ? cmdBuilders.insertParent(st.doc, id) : null
-}
 function cmdBuildersDuplicateOnly(id: string) {
   const st = useApp.getState()
   if (!st.doc) return null
