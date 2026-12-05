@@ -1,6 +1,6 @@
 import { Box } from '../layout/engine'
-import { childrenOf, getTopic, isDescendantOrSelf } from '../core/tree'
-import { ProjectDocV3 } from '../core/types'
+import { buildIndex, childrenOf, getTopic, idxAncestors, idxChildren } from '../core/tree'
+import { ProjectDocV3, isManualLayout } from '../core/types'
 import { Scene, SceneNode } from './scene'
 
 export const DETACH_MIN_DRAG_CSS = 120
@@ -48,7 +48,7 @@ export function balancedFlipZones(
   startSide: 'left' | 'right' | null,
   zoom: number,
 ): { boxes: Box[]; oppSide: 'left' | 'right' } | null {
-  if (doc.layout.kind !== 'balanced' || !startSide) return null
+  if (doc.layout.kind !== 'balanced' || doc.layout.direction !== 'both' || !startSide) return null
   const src = getTopic(doc, sourceId)
   if (!src || src.parent_id !== doc.central_topic_id) return null
   const central = scene.byId.get(doc.central_topic_id)
@@ -96,33 +96,64 @@ export function classifyAutoDragTarget(input: AutoDragClassifyInput): AutoDragRe
     zoom, inActiveCanvas, balancedStartSide, hoveredNode, overCanvasObstacle,
   } = input
   const dragDistCss = Math.hypot(pointerClient.x - startClient.x, pointerClient.y - startClient.y)
+  const index = buildIndex(doc)
+  const selected = new Set(sourceIds)
+  const descendants = new Set<string>()
+  const pending = sourceIds.flatMap(id => idxChildren(index, id))
+  for (let i = 0; i < pending.length; i++) {
+    const id = pending[i].id
+    if (descendants.has(id)) continue
+    descendants.add(id)
+    pending.push(...idxChildren(index, id))
+  }
 
   // Compute reorder hit zones and candidate slot (never include source or its descendants!)
   const band = Math.max(14, 14 / zoom)
-  const stackY = doc.layout.kind === 'balanced' || doc.layout.kind === 'logic'
-  const sourceParent = getTopic(doc, sourceIds[0])?.parent_id ?? null
+  const { kind, direction, chronological, sort_policy } = doc.layout
+  const sourceParent = index.byId.get(sourceIds[0])?.parent_id ?? null
   const groups = new Map<string, SceneNode[]>()
   for (const n of scene.nodes) {
-    if (sourceIds.some((id) => isDescendantOrSelf(doc, id, n.id))) continue
-    const t = getTopic(doc, n.id)
-    if (!t?.parent_id || sourceIds.some((id) => isDescendantOrSelf(doc, id, t.parent_id!))) continue
+    if (selected.has(n.id) || descendants.has(n.id)) continue
+    const t = index.byId.get(n.id)
+    if (!t?.parent_id || selected.has(t.parent_id) || descendants.has(t.parent_id)) continue
     const arr = groups.get(t.parent_id) ?? []
     arr.push(n)
     groups.set(t.parent_id, arr)
   }
 
+  const fullTurn = 2 * Math.PI
+  const centerX = (n: SceneNode) => n.box.x + n.box.w / 2
+  const centerY = (n: SceneNode) => n.box.y + n.box.h / 2
+  const radialCenter = scene.byId.get(doc.central_topic_id)
+  const radialDirection = direction === 'ccw' ? -1 : 1
+  const angleOf = (p: { x: number; y: number }) =>
+    Math.atan2(p.y - centerY(radialCenter!), p.x - centerX(radialCenter!))
+
   const reorderZones: Box[] = []
-  let bestMatch: { parentId: string; group: SceneNode[]; dist: number } | null = null
+  let bestMatch: { parentId: string; group: SceneNode[]; dist: number; stackY: boolean; reverse: boolean; radialStart?: number } | null = null
   const central = scene.byId.get(doc.central_topic_id)
   const centralCx = central ? central.box.x + central.box.w / 2 : 0
+  const matrixSlots = new Map(scene.matrixCells?.flatMap((cell, i) => cell.topicId ? [[cell.topicId, i] as const] : []))
 
   for (const [parentId, rawGroup] of groups) {
+    if (kind === 'timeline' && parentId === doc.central_topic_id && (chronological || sort_policy === 'by_date')) continue
     const subGroups: SceneNode[][] = []
     if (doc.layout.kind === 'balanced' && parentId === doc.central_topic_id && central) {
       const leftG = rawGroup.filter((n) => n.box.x + n.box.w / 2 < centralCx)
       const rightG = rawGroup.filter((n) => n.box.x + n.box.w / 2 >= centralCx)
       if (leftG.length) subGroups.push(leftG)
       if (rightG.length) subGroups.push(rightG)
+    } else if (matrixSlots.size && parentId === doc.central_topic_id) {
+      const rows = new Map<number, SceneNode[]>()
+      for (const n of rawGroup) {
+        const cell = matrixSlots.get(n.id)
+        if (cell === undefined) continue
+        const row = Math.floor(cell / 2)
+        const members = rows.get(row) ?? []
+        members.push(n)
+        rows.set(row, members)
+      }
+      subGroups.push(...rows.values())
     } else {
       subGroups.push(rawGroup)
     }
@@ -133,10 +164,29 @@ export function classifyAutoDragTarget(input: AutoDragClassifyInput): AutoDragRe
       const maxY = Math.max(...group.map((n) => n.box.y + n.box.h)) + band
       reorderZones.push({ x: minX, y: minY, w: maxX - minX, h: maxY - minY })
       if (pointerWorld.x < minX || pointerWorld.x > maxX || pointerWorld.y < minY || pointerWorld.y > maxY) continue
-      const minDist = Math.min(...group.map((n) => stackY
-        ? Math.abs(pointerWorld.y - (n.box.y + n.box.h / 2))
-        : Math.abs(pointerWorld.x - (n.box.x + n.box.w / 2)))) + (parentId === sourceParent ? 0 : 1e-3)
-      if (!bestMatch || minDist < bestMatch.dist) bestMatch = { parentId, group, dist: minDist }
+      const ordered = [...group].sort((a, b) => index.byId.get(a.id)!.order - index.byId.get(b.id)!.order)
+      const first = ordered[0], last = ordered[ordered.length - 1]
+      const ancestors = idxAncestors(index, parentId)
+      const isCentral = parentId === doc.central_topic_id
+      const isMainTree = isCentral || ancestors.some(t => t.id === doc.central_topic_id)
+      const parentNode = scene.byId.get(parentId)
+      const deltaX = centerX(last) - centerX(first), deltaY = centerY(last) - centerY(first)
+      const stackY = kind === 'balanced' || kind === 'logic' || kind === 'brace'
+        || kind === 'fishbone' && !isCentral
+        || kind === 'radial' && !isMainTree && Math.abs(deltaY) >= Math.abs(deltaX)
+      const reverse = kind === 'timeline' && isCentral && direction === 'left'
+        || kind === 'fishbone' && (isCentral ? direction === 'left'
+          : isMainTree && ancestors.length === 1 && !!parentNode && !!central && centerY(parentNode) < centerY(central))
+        || kind === 'radial' && !isMainTree && (stackY ? deltaY : deltaX) < 0
+      const radialStart = kind === 'radial' && isMainTree && radialCenter && parentNode
+        ? isCentral ? (doc.layout.start_angle_deg ?? -90) * Math.PI / 180
+          : angleOf({ x: centerX(parentNode), y: centerY(parentNode) }) - radialDirection * Math.PI
+        : undefined
+      const minDist = Math.min(...group.map((n) => radialStart !== undefined || matrixSlots.has(n.id)
+        ? Math.hypot(pointerWorld.x - centerX(n), pointerWorld.y - centerY(n)) : stackY
+        ? Math.abs(pointerWorld.y - centerY(n))
+        : Math.abs(pointerWorld.x - centerX(n)))) + (parentId === sourceParent ? 0 : 1e-3)
+      if (!bestMatch || minDist < bestMatch.dist) bestMatch = { parentId, group, dist: minDist, stackY, reverse, radialStart }
     }
   }
 
@@ -158,8 +208,8 @@ export function classifyAutoDragTarget(input: AutoDragClassifyInput): AutoDragRe
   }
   if (!Number.isFinite(minTargetDistCss)) minTargetDistCss = 0
 
-  const src = sourceIds.length === 1 ? getTopic(doc, sourceIds[0]) : undefined
-  const isSingleFloatingMove = doc.layout.kind !== 'freeform'
+  const src = sourceIds.length === 1 ? index.byId.get(sourceIds[0]) : undefined
+  const isSingleFloatingMove = !isManualLayout(doc.layout.kind)
     && !!src
     && src.role === 'floating'
     && src.parent_id === null
@@ -170,7 +220,7 @@ export function classifyAutoDragTarget(input: AutoDragClassifyInput): AutoDragRe
     return { intent: 'cancel', target: null, line: null, parentId: null, index: -1, msg: '', dragDistCss, minTargetDistCss }
   }
   if (hoveredNode) {
-    const isDescendantOnly = sourceIds.some((id) => hoveredNode.id !== id && isDescendantOrSelf(doc, id, hoveredNode.id))
+    const isDescendantOnly = descendants.has(hoveredNode.id)
     if (isDescendantOnly) {
       return { intent: 'invalid', target: hoveredNode.id, line: null, parentId: null, index: -1, msg: 'Không thể thả: sẽ tạo vòng lặp cha–con', dragDistCss, minTargetDistCss: 0 }
     }
@@ -195,7 +245,31 @@ export function classifyAutoDragTarget(input: AutoDragClassifyInput): AutoDragRe
   }
 
   // Priority 2b: valid sibling reorder insertion band
+  if (bestMatch?.radialStart !== undefined && radialCenter) {
+    const { parentId, group, radialStart } = bestMatch
+    const sweep = (angle: number) => ((radialDirection * (angle - radialStart)) % fullTurn + fullTurn) % fullTurn
+    const siblings = idxChildren(index, parentId).filter(t => !selected.has(t.id))
+    const bySibling = new Map(siblings.map((topic, i) => [topic.id, i]))
+    const points = group.map(node => ({ node, angle: sweep(angleOf({ x: centerX(node), y: centerY(node) })) }))
+      .sort((a, b) => a.angle - b.angle || bySibling.get(a.node.id)! - bySibling.get(b.node.id)!)
+    const pointerAngle = sweep(angleOf(pointerWorld))
+    const after = points.findIndex(point => pointerAngle < point.angle)
+    const next = after < 0 ? undefined : points[after]
+    const prev = after < 0 ? points[points.length - 1] : points[after - 1]
+    const target = next ?? prev
+    const insertion = bySibling.get(target.node.id)! + Number(!next)
+    const angle = radialStart + radialDirection * (next && prev ? (next.angle + prev.angle) / 2
+      : target.angle + (next ? -1 : 1) * 0.06)
+    const origin = { x: centerX(radialCenter), y: centerY(radialCenter) }
+    const radius = Math.hypot(centerX(target.node) - origin.x, centerY(target.node) - origin.y)
+    const at = (r: number) => ({ x: origin.x + Math.cos(angle) * r, y: origin.y + Math.sin(angle) * r })
+    const p1 = at(Math.max(0, radius - 16)), p2 = at(radius + 16)
+    return { intent: 'reorder', target: target.node.id, parentId, index: insertion,
+      line: { x1: p1.x, y1: p1.y, x2: p2.x, y2: p2.y }, msg: '', dragDistCss, minTargetDistCss: 0 }
+  }
+
   if (bestMatch) {
+    const { stackY, reverse } = bestMatch
     const sorted = [...bestMatch.group].sort((a, b) => stackY
       ? (a.box.y + a.box.h / 2) - (b.box.y + b.box.h / 2)
       : (a.box.x + a.box.w / 2) - (b.box.x + b.box.w / 2))
@@ -205,10 +279,12 @@ export function classifyAutoDragTarget(input: AutoDragClassifyInput): AutoDragRe
       const mid = stackY ? b.y + b.h / 2 : b.x + b.w / 2
       if ((stackY ? pointerWorld.y : pointerWorld.x) < mid) { slot = i; break }
     }
-    const sibs = childrenOf(doc, bestMatch.parentId).filter((s) => !sourceIds.includes(s.id))
-    const index = slot < sorted.length
-      ? Math.max(0, sibs.findIndex((s) => s.id === sorted[slot].id))
-      : (sorted.length ? Math.max(0, sibs.findIndex((s) => s.id === sorted[sorted.length - 1].id)) + 1 : 0)
+    const sibs = idxChildren(index, bestMatch.parentId).filter((s) => !selected.has(s.id))
+    const anchor = sorted[Math.min(reverse ? Math.max(0, slot - 1) : slot, sorted.length - 1)]
+    let insertion = Math.max(0, sibs.findIndex(s => s.id === anchor.id))
+      + Number(reverse ? slot === 0 : slot === sorted.length)
+    const anchorCell = matrixSlots.get(anchor.id)
+    if (anchorCell !== undefined) insertion = Math.max(Math.floor(anchorCell / 2) * 2, insertion)
     const targetNode = sorted[Math.min(slot, sorted.length - 1)]
     let line: AutoDragResult['line'] = null
     if (stackY) {
@@ -230,7 +306,7 @@ export function classifyAutoDragTarget(input: AutoDragClassifyInput): AutoDragRe
           : (sorted[slot - 1].box.x + sorted[slot - 1].box.w + sorted[slot].box.x) / 2
       line = { x1: x, y1, x2: x, y2 }
     }
-    return { intent: 'reorder', target: targetNode.id, line, parentId: bestMatch.parentId, index, msg: '', dragDistCss, minTargetDistCss: 0 }
+    return { intent: 'reorder', target: targetNode.id, line, parentId: bestMatch.parentId, index: insertion, msg: '', dragDistCss, minTargetDistCss: 0 }
   }
 
   // Priority 3: Balanced opposite-side 48px flip zone
@@ -272,7 +348,7 @@ export function classifyAutoDragTarget(input: AutoDragClassifyInput): AutoDragRe
       minTargetDistCss,
     }
   }
-  const canDetach = doc.layout.kind !== 'freeform'
+  const canDetach = !isManualLayout(doc.layout.kind)
     && !!src
     && src.parent_id !== null
     && src.role === 'normal'

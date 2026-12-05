@@ -8,11 +8,11 @@
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { captureProjectRenameTarget, useApp, type ProjectRenameTarget } from '../lib/store'
+import { captureProjectRenameTarget, hasCrosslinkDraft, useApp, type ProjectRenameTarget } from '../lib/store'
 import { placeOverlay } from '../lib/scene/overlay'
 import { getTopic } from '../lib/core/tree'
 import { buildCatalogItems, copySelection, pasteFromClipboard, registerMenuUiActions, type CatalogItem } from '../lib/core/menuCatalog'
-import { recentProjects } from '../lib/storage/projects'
+import { recentProjects, visibleRegistry } from '../lib/storage/projects'
 import { isNativeMacOS, mountNativeBridge } from '../lib/native/bridge'
 import { IconBtn, Divider } from './ui-bits'
 import {
@@ -29,11 +29,12 @@ export function AppShell() {
   const hydrated = useApp((s) => s.hydrated)
   const transitionBusy = useApp((s) => s.transitionBusy)
   const doc = useApp((s) => s.doc)
-  const saveStatus = useApp((s) => s.saveStatus)
+  const saveStatus = useApp(s => s.saveStatus === 'clean' && hasCrosslinkDraft(s) ? 'dirty' : s.saveStatus)
   const sidebar = useApp((s) => s.sidebar)
   const inspectorOpen = useApp((s) => s.inspectorOpen)
   const drawMode = useApp((s) => s.drawMode)
   const past = useApp((s) => s.past)
+  const crosslinkDraft = useApp(hasCrosslinkDraft)
   const future = useApp((s) => s.future)
   const [menuOpen, setMenuOpen] = useState<false | 'pointer' | 'keyboard'>(false)
   const menuButton = useRef<HTMLButtonElement>(null)
@@ -137,7 +138,13 @@ export function AppShell() {
         if (st.search.open) { st.openSearch(false); return }
         if (st.focusRootId) { st.exitFocus(); return }
       }
-      if (inField || e.isComposing) return
+      if (inField || e.isComposing) {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && target?.matches('[data-crosslink-editor]')) {
+          e.preventDefault()
+          if (e.shiftKey) void st.resolveConflictSaveAs(); else void st.saveNow()
+        }
+        return
+      }
       const ctrl = e.ctrlKey || e.metaKey
       const key = e.key.toLowerCase()
       if (ctrl && !inDrawToolbar) {
@@ -147,7 +154,7 @@ export function AppShell() {
           case 's': e.preventDefault(); if (e.shiftKey) st.resolveConflictSaveAs(); else void st.saveNow(); return
           case 'z': e.preventDefault(); if (e.shiftKey) st.redo(); else st.undo(); return
           case 'y': e.preventDefault(); st.redo(); return
-          case 'f': e.preventDefault(); st.openSearch(true); return
+          case 'f': if (st.doc) { e.preventDefault(); st.openSearch(true) }; return
           case 'i': e.preventDefault(); st.setImportOpen(true); return
           case 'e': e.preventDefault(); st.openExport(); return
           case ',': e.preventDefault(); st.setSettingsOpen(true); return
@@ -219,7 +226,11 @@ export function AppShell() {
   const sidebarWidth = sidebar === 'open' ? 240 : sidebar === 'collapsed' ? 48 : 0
 
   return (
-    <div onMouseDownCapture={e => { if (useApp.getState().editor && (e.target as HTMLElement).closest('[data-project-transition]')) e.preventDefault() }} className="flex h-dvh flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
+    <div onMouseDownCapture={e => {
+      const st = useApp.getState(), target = e.target as Element
+      if (st.editor && target.closest('[data-project-transition]')
+        || hasCrosslinkDraft(st) && target.closest('[data-project-transition], [data-crosslink-transition]')) e.preventDefault()
+    }} className="flex h-dvh flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       {/* Header cố định 44px — single unified command bar */}
       <header inert={transitionBusy} className="relative z-20 flex h-[44px] shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border)] bg-[var(--panel)] px-2.5" style={{ boxShadow: 'var(--shadow-sm)' }}>
         <div className="flex min-w-0 items-center gap-0.5">
@@ -236,6 +247,7 @@ export function AppShell() {
                 <button
                   ref={menuButton}
                   type="button"
+                  data-crosslink-transition
                   onClick={() => setMenuOpen(current => current ? false : 'pointer')}
                   aria-expanded={!!menuOpen}
                   aria-haspopup="menu"
@@ -260,17 +272,18 @@ export function AppShell() {
             <SaveIcon size={16} /><span className="hidden lg:inline">Lưu</span>
           </IconBtn>
           <Divider />
-          <IconBtn title={`Hoàn tác (Ctrl+Z)${past.length ? ` — ${past[past.length - 1].label}` : ''}`} disabled={!past.length} onClick={() => useApp.getState().undo()}>
+          <IconBtn title={`Hoàn tác (Ctrl+Z)${past.length && !crosslinkDraft ? ` — ${past[past.length - 1].label}` : ''}`} disabled={!past.length && !crosslinkDraft} onClick={() => useApp.getState().undo()}>
             <UndoIcon size={16} /><span className="hidden md:inline">Hoàn tác</span>
           </IconBtn>
           <IconBtn title="Làm lại (Ctrl+Y)" disabled={!future.length} onClick={() => useApp.getState().redo()}>
             <RedoIcon size={16} /><span className="hidden md:inline">Làm lại</span>
           </IconBtn>
           <Divider />
-          <IconBtn title="Thêm chủ đề con (Tab)" disabled={!doc} onClick={() => useApp.getState().addChildToSelection()}>
+          <IconBtn title="Thêm chủ đề con (Tab)" disabled={!doc}
+            onMouseDown={e => { if (useApp.getState().crosslinkEditor?.composing) e.preventDefault() }} onClick={() => useApp.getState().addChildToSelection()}>
             <PlusIcon size={16} /><span className="hidden md:inline">Thêm</span>
           </IconBtn>
-          <IconBtn buttonRef={layoutButton} title="Bố cục (8 kiểu)" active={layoutPickerOpen} aria-expanded={layoutPickerOpen} aria-haspopup="menu" disabled={!doc} onClick={() => useApp.getState().setLayoutPicker(!layoutPickerOpen)}>
+          <IconBtn buttonRef={layoutButton} title={`Bố cục (${LAYOUTS.length} kiểu)`} active={layoutPickerOpen} aria-expanded={layoutPickerOpen} aria-haspopup="menu" disabled={!doc} onClick={() => useApp.getState().setLayoutPicker(!layoutPickerOpen)}>
             <LayoutGridIcon size={16} /><span className="hidden md:inline">Bố cục</span>
           </IconBtn>
           {layoutPickerOpen && (
@@ -292,8 +305,8 @@ export function AppShell() {
         <div className="flex shrink-0 items-center gap-1.5">
           {saveStatus === 'conflict' && (
             <>
-              <button type="button" onClick={() => useApp.getState().resolveConflictReload()} className="h-7 rounded-md border border-[var(--warning)] bg-[var(--warningSoft)] px-2 text-[11.5px] font-medium text-[var(--warning)] transition-colors hover:opacity-85">Tải lại</button>
-              <button type="button" onClick={() => useApp.getState().resolveConflictSaveAs()} className="h-7 rounded-md border border-[var(--warning)] bg-[var(--warningSoft)] px-2 text-[11.5px] font-medium text-[var(--warning)] transition-colors hover:opacity-85">Lưu thành</button>
+              <button type="button" data-project-transition onClick={() => useApp.getState().resolveConflictReload()} className="h-7 rounded-md border border-[var(--warning)] bg-[var(--warningSoft)] px-2 text-[11.5px] font-medium text-[var(--warning)] transition-colors hover:opacity-85">Tải lại</button>
+              <button type="button" data-project-transition onClick={() => useApp.getState().resolveConflictSaveAs()} className="h-7 rounded-md border border-[var(--warning)] bg-[var(--warningSoft)] px-2 text-[11.5px] font-medium text-[var(--warning)] transition-colors hover:opacity-85">Lưu thành</button>
             </>
           )}
           {statusInfo && doc && (
@@ -312,6 +325,7 @@ export function AppShell() {
           </button>
           <button
             type="button"
+            data-crosslink-transition
             onClick={() => useApp.getState().openExport()}
             disabled={!doc}
             className="flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--onAccent)] shadow-sm transition-colors hover:bg-[var(--accentStrong)] disabled:cursor-not-allowed disabled:opacity-40"
@@ -375,11 +389,16 @@ function AppMenu({ focusOnOpen, onClose }: { focusOnOpen: boolean; onClose: (res
   useEffect(() => { if (focusOnOpen) ref.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus() }, [focusOnOpen])
   useEffect(() => {
     const h = (e: MouseEvent) => { if (!ref.current?.contains(e.target as Node)) onClose() }
-    const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && !e.isComposing) { e.preventDefault(); onClose(true) } }
+    const k = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return
+      e.preventDefault()
+      e.stopPropagation()
+      onClose(focusOnOpen || ref.current?.contains(document.activeElement))
+    }
     window.addEventListener('pointerdown', h, true)
-    window.addEventListener('keydown', k)
-    return () => { window.removeEventListener('pointerdown', h, true); window.removeEventListener('keydown', k) }
-  }, [onClose])
+    window.addEventListener('keydown', k, true)
+    return () => { window.removeEventListener('pointerdown', h, true); window.removeEventListener('keydown', k, true) }
+  }, [focusOnOpen, onClose])
 
   const st = () => useApp.getState()
   const { leftGroups, rightGroups } = useMemo(() => {
@@ -469,6 +488,7 @@ function AppMenu({ focusOnOpen, onClose }: { focusOnOpen: boolean; onClose: (res
     <div
       ref={ref}
       role="menu"
+      data-crosslink-transition
       aria-label="Menu ứng dụng"
       className="fixed left-2 top-[48px] z-[80] max-h-[calc(100dvh-56px)] w-[680px] max-w-[calc(100vw-16px)] overflow-y-auto rounded-xl border border-[var(--border)] bg-[var(--panel)] omm-fade-in"
       style={{ boxShadow: 'var(--shadow-pop)' }}
@@ -500,7 +520,7 @@ function Sidebar({ width }: { width: number }) {
   const [ctx, setCtx] = useState<{ x: number; y: number; target: ProjectRenameTarget } | null>(null)
   const list = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return [...registry].sort((a, b) => (b.lastOpened > a.lastOpened ? 1 : -1)).filter((m) => !q || m.name.toLowerCase().includes(q))
+    return visibleRegistry(registry).sort((a, b) => (b.lastOpened > a.lastOpened ? 1 : -1)).filter((m) => !q || (m.name ?? m.id).toLowerCase().includes(q))
   }, [registry, query])
 
   useLayoutEffect(() => {
@@ -579,6 +599,7 @@ function Sidebar({ width }: { width: number }) {
                     aria-label="Đổi tên dự án"
                     onClick={(e) => e.stopPropagation()}
                     onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
                       if (e.key === 'Enter') {
                         const v = (e.target as HTMLInputElement).value.trim()
                         if (v) void useApp.getState().renameStoredProject(renaming.id, v, renaming)
@@ -663,18 +684,20 @@ function LayoutPopover({ anchorRef, currentKind, onSelect, onClose }: {
     return () => window.removeEventListener('resize', place)
   }, [anchorRef])
 
+  const closeRef = useRef(onClose)
+  useLayoutEffect(() => { closeRef.current = onClose }, [onClose])
   useEffect(() => {
     popRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node
       if (popRef.current?.contains(target) || anchorRef.current?.contains(target)) return
-      onClose(false)
+      closeRef.current(false)
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.isComposing && !document.querySelector('[role="dialog"]')) {
         e.preventDefault()
         e.stopPropagation()
-        onClose(true)
+        closeRef.current(true)
       }
     }
     window.addEventListener('pointerdown', onPointerDown, true)
@@ -683,7 +706,7 @@ function LayoutPopover({ anchorRef, currentKind, onSelect, onClose }: {
       window.removeEventListener('pointerdown', onPointerDown, true)
       window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [anchorRef, onClose])
+  }, [anchorRef])
 
   return createPortal(
     <div
@@ -696,7 +719,7 @@ function LayoutPopover({ anchorRef, currentKind, onSelect, onClose }: {
       style={{ left: pos.left, top: pos.top, boxShadow: 'var(--shadow-pop)' }}
     >
       <div className="mb-2 px-1 text-[11px] font-semibold uppercase tracking-wide text-[var(--text2)]">Chọn bố cục — click để áp dụng</div>
-      <div className="grid grid-cols-4 gap-1.5">
+      <div className="grid grid-cols-2 gap-1.5 min-[440px]:grid-cols-4">
         {LAYOUTS.map((l) => (
           <button
             key={l.id}

@@ -1,4 +1,4 @@
-import { Asset, Crosslink, ProjectDocV3, Topic, uuid } from './types'
+import { Asset, Crosslink, isManualLayout, ProjectDocV3, stableSeed, Topic, uuid } from './types'
 import { descendantsOf, getTopic } from './tree'
 import { Command } from './commands'
 
@@ -16,6 +16,11 @@ export function copyBranch(doc: ProjectDocV3, rootId: string): BranchClipboard |
 
 export function pasteBranch(doc: ProjectDocV3, clip: BranchClipboard, parentId: string, position?: { x: number; y: number }): Command {
   if (!getTopic(doc, parentId)) throw new Error('Node đích không tồn tại')
+  const source = clip.topics.find(t => t.id === clip.rootId)
+  if (!source) throw new Error('Clipboard không có node gốc')
+  const delta = position && source.manual_position
+    ? { x: position.x - source.manual_position.x, y: position.y - source.manual_position.y }
+    : { x: 32, y: 32 }
   const idMap = new Map(clip.topics.map(t => [t.id, uuid()]))
   const assetMap = new Map<string, string>()
   const assets: Asset[] = []
@@ -29,15 +34,20 @@ export function pasteBranch(doc: ProjectDocV3, clip: BranchClipboard, parentId: 
   const topics = clip.topics.map(t => {
     const root = t.id === clip.rootId
     if (t.image && !assetMap.has(t.image.asset_id)) throw new Error('Clipboard thiếu dữ liệu ảnh. Hãy sao chép lại nhánh nguồn.')
-    return { ...structuredClone(t), id: idMap.get(t.id)!, parent_id: root ? parentId : idMap.get(t.parent_id!) ?? parentId,
+    const id = idMap.get(t.id)!
+    return { ...structuredClone(t), id, parent_id: root ? parentId : idMap.get(t.parent_id!) ?? parentId,
       role: 'normal' as const,
+      branch_color_seed: stableSeed(id),
       image: t.image ? { ...t.image, asset_id: assetMap.get(t.image.asset_id)! } : t.image,
-      manual_position: root && position ? { ...position } : t.manual_position ? { x: t.manual_position.x + 32, y: t.manual_position.y + 32 } : null }
+      manual_position: root && position ? { ...position } : t.manual_position ? { x: t.manual_position.x + delta.x, y: t.manual_position.y + delta.y } : null }
   })
   const root = topics.find(t => t.id === idMap.get(clip.rootId))
   if (!root) throw new Error('Clipboard không có node gốc')
   const crosslinks = (clip.crosslinks ?? []).filter(c => idMap.has(c.source) && idMap.has(c.target)).map(c => ({
     ...c, id: uuid(), source: idMap.get(c.source)!, target: idMap.get(c.target)!,
+    waypoints: !c.waypoints?.length ? c.waypoints : isManualLayout(doc.layout.kind)
+      ? c.waypoints.map(p => ({ x: p.x + delta.x, y: p.y + delta.y }))
+      : structuredClone(c.waypoints),
   }))
   return { type: 'addSubtree', crosslinks, topics: [root, ...topics.filter(t => t !== root)], assets, rootParentId: parentId, rootIndex: null, focusEditor: false }
 }

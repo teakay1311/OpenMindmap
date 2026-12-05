@@ -8,18 +8,19 @@
 import { create } from 'zustand'
 import { fitChangedFixedNodes, buildScene } from './scene/scene'
 import {
-  ProjectDocV3, Topic, newProjectDoc, getTheme, uuid, newTopic, LayoutKind, defaultLayout, assertUniqueTopicIds, assertValidImportedProject,
+  ProjectDocV3, Topic, newProjectDoc, getTheme, uuid, newTopic, LayoutKind, defaultLayout, isManualLayout, assertUniqueTopicIds, assertValidImportedProject, LIMITS, topicDepths,
 } from './core/types'
-import { Command, applyCommand, cmdBuilders, makeChildTopic } from './core/commands'
+import { Command, applyCommand, deletionIds, cmdBuilders, makeChildTopic } from './core/commands'
 import { getTopic, descendantsOf, childrenOf, subtreeSize } from './core/tree'
 import {
-  AppSettings, loadSettings, saveSettings, defaultSettings,
-  loadRegistry, saveRegistry, removeMeta, loadProject, readStoredProject, metaFromDoc, upsertMeta, saveProjectAtomic,
-  pushTrash, saveSession, loadSession, writeDraftJournal, clearDraftJournal,
+  AppSettings, loadSettings, saveSettings, defaultSettings, normalizeSettings,
+  loadRegistry, assertRegistryTarget, registryContainsId, rawRegistryEntry, removeMeta, loadProject, readStoredProject, restoredProjectMetadata, upsertMeta, saveProjectAtomic, matchesTrashSource, inspectTrashRestore, isValidTrashItem, trashCandidate, purgeVerifiedTrashItem, removeVerifiedTrashItem,
+  pushTrash, prepareRestoreAuxiliary, restoreScopedAuxiliary, updateVerifiedTrashItem, auxiliaryKeyForWrite, generationAuxiliaryKey, isAuxiliaryProtected, saveSession, loadSession, loadUnprotectedSession, isTransferSessionProtected, writeDraftJournal, clearDraftJournal, isRecoveryProtected, recoveryBackupStillExists,
   watchProjectConflict, markCleanShutdown, clearCleanShutdownFlag, collectRecoveryCandidates,
-  RecoveryCandidate, simpleHash, readDraftJournal, trashList, removeFromTrash, saveTrashList, isSameTrashItem, isTrashRestorePending, type TrashItem, type ProjectMeta, type DraftJournalRecord, STORAGE_KEYS,
+  RecoveryCandidate, simpleHash, readDraftJournal, trashList, saveTrashList, isSameTrashItem, isTrashRestorePending, type TrashItem, type ProjectMeta, type DraftJournalRecord, type TransferRecoveryProtection, STORAGE_KEYS,
 } from './storage/projects'
-import { commitNativeOpen, inspectNativeImportId, persistProject, persistProjectLocked, projectRaw, withStorageWrite, writeAndVerifyMetadata } from './storage/persistence'
+import { hasNativeTransferBridge, readTransferRecoveryProtection } from './native/transferBridge'
+import { commitNativeOpen, inspectNativeImportId, persistProject, persistProjectLocked, projectRaw, withStorageWrite, writeAndVerifyMetadata, type NativeComparisonOptions, type NativeOpenProof } from './storage/persistence'
 
 export type SaveStatus = 'none' | 'clean' | 'dirty' | 'saving' | 'error' | 'conflict'
 export type SaveResult = { kind: 'saved'; projectId: string; revision: number; stillDirty: boolean } | { kind: 'error' | 'conflict' | 'cancelled'; message?: string }
@@ -33,7 +34,17 @@ let _flushCamera: (() => Promise<boolean>) | undefined
 
 export interface Toast { id: string; severity: 'info' | 'warn' | 'error' | 'success'; text: string; detail?: string }
 export interface EditorState { sessionId: string; nodeId: string; field: 'title' | 'notes'; draft: string; baseText: string }
-export interface ExportDialogState { open: boolean; optionsRevision: number | null; scopeRootId?: string | null }
+interface CrosslinkEditorState { sessionId: string; projectId: string; generation: number; linkId: string; base: string; text: string; composing: boolean }
+export interface ExportDialogState {
+  open: true
+  scopeRootId: string | null
+  generation: number
+  source: ProjectDocV3
+  draft: CrosslinkEditorState | null
+  conflict: boolean
+  snapshot: ProjectDocV3
+  pendingLabel: boolean
+}
 export interface ImportDialogState { open: boolean }
 
 const HISTORY_MAX_ENTRIES = 150
@@ -84,6 +95,7 @@ export interface AppState {
   cameraBeforeFocus: { x: number; y: number; zoom: number } | null
   search: { open: boolean; query: string; replace: string; matchCase: boolean; inNotes: boolean; index: number; matches: string[] }
   editor: EditorState | null
+  crosslinkEditor: CrosslinkEditorState | null
   /* dialogs */
   importOpen: boolean
   exportOpen: ExportDialogState | null
@@ -108,7 +120,7 @@ export interface AppState {
   duplicateProject: (id: string) => Promise<boolean>
   deleteProject: (id: string) => void
   removeRecent: (id: string) => Promise<boolean>
-  openNativeDoc: (doc: ProjectDocV3, options?: { taskId?: string; ignoreUpdatedAt?: boolean }) => Promise<boolean>
+  openNativeDoc: (doc: ProjectDocV3, options?: NativeComparisonOptions & { taskId?: string }) => Promise<boolean>
   importOutline: (doc: ProjectDocV3) => Promise<boolean>
   closeProject: () => Promise<boolean>
   /* commands */
@@ -116,7 +128,7 @@ export interface AppState {
   undo: () => void
   redo: () => void
   /* save */
-  saveNow: () => Promise<SaveResult>
+  saveNow: (keepCrosslinkDraft?: boolean) => Promise<SaveResult>
   scheduleAutosave: () => void
   resolveConflictReload: () => Promise<boolean>
   resolveConflictSaveAs: () => Promise<boolean>
@@ -143,6 +155,10 @@ export interface AppState {
   updateDraft: (text: string) => void
   commitEdit: () => boolean
   cancelEdit: () => void
+  updateCrosslinkDraft: (id: string, text: string, composing?: boolean) => string | undefined
+  finishCrosslinkComposition: (sessionId: string, text: string) => void
+  commitCrosslinkEdit: (nativeClosing?: boolean) => boolean
+  cancelCrosslinkEdit: (id: string) => void
   /* dialogs */
   setImportOpen: (v: boolean) => void
   openExport: (scopeRootId?: string | null) => void
@@ -211,6 +227,7 @@ export const useApp = create<AppState>((set, get) => ({
   cameraBeforeFocus: null,
   search: { open: false, query: '', replace: '', matchCase: false, inNotes: false, index: 0, matches: [] },
   editor: null,
+  crosslinkEditor: null,
   importOpen: false,
   exportOpen: null,
   settingsOpen: false,
@@ -226,37 +243,50 @@ export const useApp = create<AppState>((set, get) => ({
 
   /* ---------------- init ---------------- */
   init: () => {
-    if (get().hydrated) return
-    try {
-    const settings = loadSettings()
-    const registry = loadRegistry()
-    const unreadable = new Set<string>()
-    const candidates = collectRecoveryCandidates(id => unreadable.add(id))
-    clearCleanShutdownFlag()
-    set({ hydrated: true, settings, registry, recovery: { open: candidates.length > 0, candidates } })
-    applyAppearance(settings.appearance)
-    applyReduceMotion(settings.reduceMotion)
-    // Áp dụng mặc định Canvas từ Cài đặt (trước đây 3 toggle này chỉ lưu,
-    // không có code nào đọc để áp dụng)
-    set({ gridOn: settings.gridVisible, snapOn: settings.snapToGrid, minimapOn: settings.minimapDefault })
-    // mở project gần nhất
-    const last = settings.lastProjectId && registry.find((m) => m.id === settings.lastProjectId)
-    if (last) {
-      if (loadProject(last.id)) void requestTransition(() => openStored(last.id, false))
-      else unreadable.add(last.id)
+    const initialize = (protection?: TransferRecoveryProtection) => {
+      if (get().hydrated) return
+      try {
+        const settings = loadSettings()
+        const unreadable = new Set<string>()
+        let registryUnavailable = false
+        const registry = loadRegistry(id => { if (id) unreadable.add(id); else registryUnavailable = true }, true)
+        const backupConflicts = new Set<string>()
+        const candidates = collectRecoveryCandidates(id => unreadable.add(id), protection, id => backupConflicts.add(id))
+        if (!protection?.unavailable) clearCleanShutdownFlag()
+        set({ hydrated: true, settings, registry, recovery: { open: candidates.length > 0, candidates } })
+        applyAppearance(settings.appearance)
+        applyReduceMotion(settings.reduceMotion)
+        // Áp dụng mặc định Canvas từ Cài đặt (trước đây 3 toggle này chỉ lưu,
+        // không có code nào đọc để áp dụng)
+        set({ gridOn: settings.gridVisible, snapOn: settings.snapToGrid, minimapOn: settings.minimapDefault })
+        // mở project gần nhất
+        const lastId = settings.lastProjectId
+        if (lastId && (registryUnavailable || registry.some(m => m.id === lastId))) {
+          if (loadProject(lastId)) void requestTransition(() => openStored(lastId, false, registryUnavailable))
+          else unreadable.add(lastId)
+        }
+        if (backupConflicts.size) get().toast('warn', 'Bản sao lưu cùng revision có nội dung khác nhau',
+          [...backupConflicts].map(id => registry.find(row => row.id === id)?.name ?? id).join(', '))
+        if (unreadable.size) get().toast('warn', 'Một số dữ liệu không đọc được', [...unreadable].map(id => registry.find(m => m.id === id)?.name ?? id).join(', '))
+        window.addEventListener('pagehide', flushCameraSession)
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'hidden') void flushCameraSession()
+        })
+        window.addEventListener('beforeunload', (event) => {
+          const cur = get()
+          if (isUntouchedRegistryReadOnly(cur)) return
+          if (hasUnsaved(cur)) { event.preventDefault(); event.returnValue = ''; return }
+          try { markCleanShutdown() } catch { /* never discard document on a storage error */ }
+        })
+        get()._startWatch()
+      } catch (e) { set({ hydrated: true }); reportError('Không đọc được dữ liệu lưu trữ', e) }
     }
-    if (unreadable.size) get().toast('warn', 'Một số dữ liệu không đọc được', [...unreadable].map(id => registry.find(m => m.id === id)?.name ?? id).join(', '))
-    window.addEventListener('pagehide', flushCameraSession)
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') void flushCameraSession()
-    })
-    window.addEventListener('beforeunload', (event) => {
-      const cur = get()
-      if (hasUnsaved(cur)) { event.preventDefault(); event.returnValue = ''; return }
-      try { markCleanShutdown() } catch { /* never discard document on a storage error */ }
-    })
-    get()._startWatch()
-    } catch (e) { set({ hydrated: true }); reportError('Không đọc được dữ liệu lưu trữ', e) }
+    if (get().hydrated) return
+    if (!hasNativeTransferBridge()) initialize()
+    else if (navigator.locks) {
+      void withStorageWrite(async () => initialize(await readTransferRecoveryProtection()))
+        .catch(() => initialize({ unavailable: true }))
+    } else void readTransferRecoveryProtection().then(initialize)
   },
 
   _startWatch: () => {
@@ -268,7 +298,7 @@ export const useApp = create<AppState>((set, get) => ({
       try {
         const cur = get()
         if (cur.doc?.project_id === doc.project_id && (projectRaw(doc.project_id) !== cur.persistedRaw
-          || loadRegistry().find(item => item.id === doc.project_id)?.storageEpoch !== projectEpoch(cur, doc.project_id))) {
+          || !isRegistryReadOnly(cur) && loadRegistry().find(item => item.id === doc.project_id)?.storageEpoch !== projectEpoch(cur, doc.project_id))) {
           if (cur.saveStatus !== 'conflict') cur.toast('warn', 'Xung đột tệp', 'Dự án đã thay đổi hoặc bị xóa ở tab khác. Chọn Tải lại hoặc Lưu thành.')
           set({ saveStatus: 'conflict' })
         }
@@ -312,7 +342,12 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       const original = projectRaw(id)
       const expected = target ?? loadRegistry().find(meta => meta.id === id)
-      return await withStorageWrite(() => {
+      return await withStorageWrite(async () => {
+        const before = get()
+        const protection = hasNativeTransferBridge() ? await readTransferRecoveryProtection() : undefined
+        if (get().generation !== before.generation || get().doc !== before.doc || get().editor !== before.editor) {
+          throw new Error('Phiên đang làm việc đã thay đổi trong lúc xác minh quyền ghi.')
+        }
         const registry = loadRegistry()
         const meta = registry.find(entry => entry.id === id)
         const raw = projectRaw(id)
@@ -326,9 +361,9 @@ export const useApp = create<AppState>((set, get) => ({
           && identity.initialEpochRaw === raw && legacy.raw === raw
         if (!expected || !meta || (meta.storageEpoch !== expected.storageEpoch && !openedLegacyHere)
           || !raw || raw !== original || (legacy && legacy.raw !== raw)
-          || isTrashRestorePending(id, meta.storageEpoch)
+          || isTrashRestorePending(id, meta.storageEpoch, protection)
           || (st.doc?.project_id === id && (projectEpoch(st, id) !== meta.storageEpoch || st.persistedRaw !== raw))) {
-          set({ registry })
+          set({ registry: loadRegistry(undefined, true) })
           throw new Error('Dự án đã thay đổi hoặc đang khôi phục. Hãy chọn lại dự án trước khi đổi tên.')
         }
         if (st.doc?.project_id === id) return st.renameProject(name)
@@ -336,9 +371,9 @@ export const useApp = create<AppState>((set, get) => ({
         if (!doc) throw new Error('Dữ liệu dự án không hợp lệ.')
         const res = applyCommand(doc, { type: 'renameProject', before: doc.name, after: name })
         if (!res.ok) throw new Error(res.error)
-        const result = persistProjectLocked(doc, raw, { identity: { storageEpoch: meta.storageEpoch } })
+        const result = persistProjectLocked(doc, raw, { auxiliaryProtection: protection, identity: { storageEpoch: meta.storageEpoch } })
         if (result.kind !== 'saved') throw new Error(result.message)
-        set({ registry: loadRegistry() })
+        set({ registry: loadRegistry(undefined, true) })
         return true
       })
     } catch (e) { reportError('Đổi tên thất bại', e); return false }
@@ -367,13 +402,15 @@ export const useApp = create<AppState>((set, get) => ({
         const run = async () => {
           const source = get()
           try {
-            await withStorageWrite(() => {
+            await withStorageWrite(async () => {
+              const protection = await currentAuxiliaryProtection()
               const st = get()
               try {
                 const raw = projectRaw(id)
+                assertRegistryTarget(id, readStoredProject(raw, id))
                 if (expected === undefined) expected = st.doc?.project_id === id ? st.persistedRaw : raw
                 const storedMeta = loadRegistry().find(meta => meta.id === id)
-                if (isTrashRestorePending(id, storedMeta?.storageEpoch)) throw new Error(pendingTrashRestoreMessage)
+                if (isTrashRestorePending(id, storedMeta?.storageEpoch, protection)) throw new Error(pendingTrashRestoreMessage)
                 if ((raw !== null && (raw !== expected || storedMeta?.storageEpoch !== meta?.storageEpoch
                   || (st.doc?.project_id === id && storedMeta?.storageEpoch !== projectEpoch(st, id)))) || (!raw && !trashed)) {
                   throw new Error('Dự án đã thay đổi hoặc bị xóa ở tab khác.')
@@ -382,14 +419,15 @@ export const useApp = create<AppState>((set, get) => ({
                 if (raw !== null && !trashed) {
                   const doc = readStoredProject(raw, id)
                   if (!doc) throw new Error('Không đọc được dự án cần đưa vào thùng rác.')
-                  const retired = items.filter(item => item.restoreId === id && storedMeta && (item.restoreEpoch
-                    ? item.restorePrepared && item.restoreEpoch === storedMeta.storageEpoch
-                    : JSON.stringify(trashCandidate(item, id)) === raw))
+                  const restoreMarkers = items.filter(item => item.restoreId === id)
+                  const retired = restoreMarkers.length === 1
+                    ? restoreMarkers.filter(item => inspectTrashRestore(item, raw, storedMeta, undefined, protection) === 'complete') : []
                   const previous = items.find(item => item.id === id)
-                  if (previous && !retired.includes(previous) && previous.restoreId) {
+                  if (previous && (!isValidTrashItem(previous) || !retired.includes(previous) && previous.restoreId)) {
                     throw new Error('Mục khôi phục cũ chưa xác minh được. Dữ liệu được giữ nguyên.')
                   }
-                  trashed = pushTrash(doc, retired, storedMeta?.storageEpoch ?? null)
+                  trashed = pushTrash(doc, retired, storedMeta?.storageEpoch ?? null,
+                    e => get().toast('warn', 'Chưa dọn hết dữ liệu phụ Thùng rác', String(e)), protection)
                 }
                 const saved = trashList().find(item => item.id === id)
                 if (!trashed || !isSameTrashItem(saved, trashed)) {
@@ -405,8 +443,14 @@ export const useApp = create<AppState>((set, get) => ({
                   saveSettings({ ...settings, lastProjectId: null })
                   if (loadSettings().lastProjectId === id) throw new Error('Không cập nhật được dự án mở gần nhất.')
                 }
-                clearDraftJournal(id)
-                if (readDraftJournal(id)) throw new Error('Không dọn được bản nháp.')
+                const journalKey = saved.scopedAuxiliary?.includes('journal') && saved.sourceStorageEpoch
+                  ? generationAuxiliaryKey('journal', id, saved.sourceStorageEpoch) : STORAGE_KEYS.journal(id)
+                const journal = localStorage.getItem(journalKey)
+                const owner = source.doc?.project_id === id ? source : st.doc?.project_id === id ? st : null
+                if (journal !== null && owner && closeOwnsDraft(owner, journal) && !isAuxiliaryProtected('journal', journalKey, journal, protection) && localStorage.getItem(journalKey) === journal) {
+                  clearDraftJournal(id, journalKey)
+                  if (localStorage.getItem(journalKey) !== null) throw new Error('Không dọn được bản nháp.')
+                }
               } catch (error) {
                 const current = get()
                 if (source.doc?.project_id === id && current.doc?.project_id === id
@@ -424,12 +468,12 @@ export const useApp = create<AppState>((set, get) => ({
               }
             })
           } catch (error) {
-            try { set({ registry: loadRegistry(), settings: loadSettings() }) } catch { /* storage unavailable */ }
+            try { set({ registry: loadRegistry(undefined, true), settings: loadSettings() }) } catch { /* storage unavailable */ }
             reportError('Chuyển vào thùng rác thất bại', error)
             return false
           }
           if (get().doc?.project_id === id) deactivate()
-          set({ registry: loadRegistry(), settings: loadSettings() })
+          set({ registry: loadRegistry(undefined, true), settings: loadSettings() })
           get().toast('info', 'Đã chuyển vào thùng rác')
           return true
         }
@@ -441,33 +485,51 @@ export const useApp = create<AppState>((set, get) => ({
     try { await setRecentVisibility(id, true); return true }
     catch (e) { reportError('Không cập nhật được danh sách', e); return false }
   },
-  openNativeDoc: (doc, options) => {
+  openNativeDoc: async (doc, options) => {
     try { assertValidImportedProject(doc) }
     catch (e) { reportError('Tệp dự án không hợp lệ', e); return Promise.resolve(false) }
     const st = get()
     const taskId = options?.taskId ?? `oneshot:${doc.project_id}:${uuid()}`
     const verified = verifiedNativeWrites.get(taskId)
-    if (!verified && st.doc?.project_id === doc.project_id) {
-      const check = inspectNativeImportId(doc, { ignoreUpdatedAt: options?.ignoreUpdatedAt })
-      if (check.kind === 'collision') {
-        reportError('Không thể mở giữ ID', check.message)
-        return Promise.resolve(false)
-      }
-      if (check.kind === 'equivalent' && !hasUnsaved(st)) {
-        return Promise.resolve(true)
+    if (!verified && st.doc?.project_id === doc.project_id
+      && !loadRegistry().find(meta => meta.id === doc.project_id)?.pendingNativeOpen) {
+      try {
+        const { check, alreadyCurrent } = await withStorageWrite(() => {
+          const check = inspectNativeImportId(doc, options)
+          const current = get()
+          const alreadyCurrent = check.kind === 'equivalent' && current.generation === st.generation
+            && current.persistedRaw === check.raw && !hasUnsaved(current)
+          return { check, alreadyCurrent }
+        })
+        if (check.kind === 'collision') {
+          reportError('Không thể mở giữ ID', check.message)
+          return false
+        }
+        if (alreadyCurrent) return true
+      } catch (error) {
+        reportError('Không thể mở giữ ID', error)
+        return false
       }
     }
     return requestTransition(async () => {
       const entry = verifiedNativeWrites.get(taskId)
       const expectedCandidateRaw = JSON.stringify(doc)
       const canRetryVerified = !!entry && entry.projectId === doc.project_id && entry.candidateRaw === expectedCandidateRaw
+        && entry.normalizedV3RevisionZero === options?.normalizedV3RevisionZero
+        && entry.ignoreUpdatedAt === options?.ignoreUpdatedAt
+      if (entry && !canRetryVerified) verifiedNativeWrites.delete(taskId)
+      let protection: TransferRecoveryProtection | undefined
       const r = await commitNativeOpen(doc, {
-        verifiedRaw: canRetryVerified ? entry.verifiedRaw : undefined,
-        ignoreUpdatedAt: options?.ignoreUpdatedAt,
+        ...options, proof: canRetryVerified ? entry.proof : undefined,
+        beforeOpen: hasNativeTransferBridge() ? async () => { protection = await readTransferRecoveryProtection() } : undefined,
+        onOpen: (opened, raw) => activate(opened, raw, false, protection),
       })
       if (r.kind === 'error') {
-        if (r.verifiedRaw) {
-          verifiedNativeWrites.set(taskId, { projectId: doc.project_id, candidateRaw: expectedCandidateRaw, verifiedRaw: r.verifiedRaw })
+        if (r.proof) {
+          verifiedNativeWrites.set(taskId, {
+            projectId: doc.project_id, candidateRaw: expectedCandidateRaw, proof: r.proof,
+            normalizedV3RevisionZero: options?.normalizedV3RevisionZero, ignoreUpdatedAt: options?.ignoreUpdatedAt,
+          })
         }
         reportError('Mở dự án nhập thất bại', r.message)
         return false
@@ -478,7 +540,6 @@ export const useApp = create<AppState>((set, get) => ({
         return false
       }
       verifiedNativeWrites.delete(taskId)
-      activate(r.doc, r.raw)
       return true
     })
   },
@@ -497,30 +558,39 @@ export const useApp = create<AppState>((set, get) => ({
   restoreTrash: async (expected) => {
     try {
       if (get().transitionBusy || get().leavePrompt) return false
-      const restored = await withStorageWrite(() => {
+      const restored = await withStorageWrite(async () => {
+        const protection = await currentAuxiliaryProtection()
+        if (protection?.unavailable) throw new Error('Chưa đọc được bằng chứng bảo vệ Transfer. Hãy thử lại.')
         const items = trashList()
         let item = items.find(item => item.id === expected.id)
         if (!isSameTrashItem(item, expected)) throw new Error('Mục trong thùng rác đã thay đổi hoặc không còn tồn tại.')
+        if (!isValidTrashItem(item) || items.filter(entry => entry.id === expected.id).length !== 1) {
+          throw new Error('Tài liệu trong thùng rác không hợp lệ.')
+        }
         const registry = loadRegistry()
         const sourceId = item.id
         const restoreId = item.restoreId ?? (projectRaw(sourceId) !== null ? uuid() : sourceId)
+        assertRegistryTarget(restoreId)
         const candidate = trashCandidate(item, restoreId)
         const candidateRaw = JSON.stringify(candidate)
-        if (!readStoredProject(candidateRaw, restoreId)) throw new Error('Tài liệu trong thùng rác không hợp lệ.')
         const current = projectRaw(restoreId)
         const meta = registry.find(entry => entry.id === restoreId)
-        if (item.restoreId && !item.restoreEpoch) {
-          if (!meta || current !== candidateRaw || !readStoredProject(current, restoreId)) {
-            throw new Error('Không đủ thông tin để xác nhận lượt khôi phục cũ. Dữ liệu được giữ nguyên.')
-          }
-          removeVerifiedTrashItem(item)
-          return candidate
+        const markers = items.filter(entry => entry.restoreId === restoreId)
+        if (markers.length && (markers.length !== 1 || markers[0] !== item)) {
+          throw new Error('Không xác minh được đích khôi phục. Dữ liệu được giữ nguyên.')
         }
-        if (item.restoreEpoch && meta?.storageEpoch === item.restoreEpoch) {
-          const live = item.restorePrepared && readStoredProject(current, restoreId)
-          if (!live) throw new Error('Dữ liệu khôi phục không khớp dự án hiện tại.')
-          removeVerifiedTrashItem(item)
-          return live
+        if (item.restoreId) {
+          const verified = inspectTrashRestore(item, current, meta, undefined, protection)
+          if (verified === 'invalid') throw new Error('Bản khôi phục không khớp hoặc đã bị xóa. Dữ liệu được giữ nguyên.')
+          if (verified === 'complete') {
+            removeVerifiedTrashItem(item, true, protection)
+            return readStoredProject(current, restoreId)!
+          }
+        }
+        if (meta?.storageEpoch && meta.storageEpoch === item.restoreEpoch) {
+          item = restoreScopedAuxiliary(item, protection)
+          removeVerifiedTrashItem(item, true, protection)
+          return readStoredProject(current, restoreId)!
         }
         const orphan = meta && restoreId === sourceId && current === null && !item.restorePrepared
           && matchesTrashSource(item, meta) ? meta : undefined
@@ -547,20 +617,29 @@ export const useApp = create<AppState>((set, get) => ({
           if (!result.ok) throw new Error(result.error)
         }
         if (projectRaw(restoreId) !== candidateRaw) throw new Error('Không xác thực được tài liệu khôi phục.')
-        if (!item.restorePrepared) item = updateVerifiedTrashItem(item, { ...item, restorePrepared: true })
-        if (restoreId === sourceId && typeof item.sourceStorageEpoch === 'string') {
+        if (!item.restorePrepared) item = updateVerifiedTrashItem(item, {
+          ...item, restorePrepared: true,
+
+        })
+        item = prepareRestoreAuxiliary(item, protection)
+        item = restoreScopedAuxiliary(item, protection)
+        const sourceEpoch = item.sourceStorageEpoch
+        if (restoreId === sourceId && typeof sourceEpoch === 'string') {
+          item = restoreScopedAuxiliary(item, protection)
           const session = loadSession(restoreId)
-          if (session?.storageEpoch === item.sourceStorageEpoch) saveSession(restoreId, { ...session, storageEpoch: restoreEpoch })
+          if (session?.storageEpoch === sourceEpoch) {
+            saveSession(restoreId, { ...session, storageEpoch: restoreEpoch })
+          }
         }
-        const restoredMeta = { ...metaFromDoc(candidate), storageEpoch: restoreEpoch }
+        const restoredMeta = restoredProjectMetadata(item, candidate, restoreEpoch)
         upsertMeta(restoredMeta)
-        if (JSON.stringify(loadRegistry().find(entry => entry.id === restoreId)) !== JSON.stringify(restoredMeta)) {
+        if (JSON.stringify(rawRegistryEntry(restoreId)) !== JSON.stringify(restoredMeta)) {
           throw new Error('Không xác thực được metadata của bản khôi phục.')
         }
-        removeVerifiedTrashItem(item)
+        removeVerifiedTrashItem(item, true, protection)
         return candidate
       })
-      set({ registry: loadRegistry() })
+      set({ registry: loadRegistry(undefined, true) })
       get().toast('success', 'Đã khôi phục dự án', restored.name)
       return true
     } catch (e) { reportError('Khôi phục thất bại', e); return false }
@@ -568,36 +647,31 @@ export const useApp = create<AppState>((set, get) => ({
   purgeTrash: async (expected) => {
     const id = expected.id
     try {
-      await withStorageWrite(() => {
-        const item = trashList().find(item => item.id === id)
+      const keptAuxiliary = await withStorageWrite(async () => {
+        const protection = await currentAuxiliaryProtection()
+        const items = trashList()
+        const item = items.find(item => item.id === id)
         if (!isSameTrashItem(item, expected)) throw new Error('Mục trong thùng rác đã thay đổi hoặc không còn tồn tại.')
+        if (!isValidTrashItem(item) || items.filter(entry => entry.id === id).length !== 1) {
+          throw new Error('Tài liệu trong thùng rác không hợp lệ.')
+        }
         if (projectRaw(id) !== null || (item.restoreId && projectRaw(item.restoreId) !== null)) {
           throw new Error('Dự án hoặc bản khôi phục vẫn tồn tại. Hãy thử Khôi phục để hoàn tất.')
         }
-        const linkedKeys = [STORAGE_KEYS.backup(id), STORAGE_KEYS.journal(id), STORAGE_KEYS.session(id)]
-        for (const key of linkedKeys) {
-          localStorage.removeItem(key)
-          if (localStorage.getItem(key) !== null) throw new Error('Không xác thực được việc dọn dữ liệu dự án.')
+        assertRegistryTarget(id)
+        if (item.restoreId && (items.filter(entry => entry.restoreId === item.restoreId).length !== 1
+          || inspectTrashRestore(item, null, loadRegistry().find(meta => meta.id === item.restoreId)) === 'invalid')) {
+          throw new Error('Không xác minh được lượt khôi phục. Dữ liệu được giữ nguyên.')
         }
-        if (loadRegistry().some(meta => meta.id === id)) {
-          removeMeta(id)
-          if (loadRegistry().some(meta => meta.id === id)) throw new Error('Không dọn được mục trong danh sách dự án.')
+        if (items.some(entry => entry !== item && entry.restoreId === id)) {
+          throw new Error('Dự án đang được dùng làm đích khôi phục.')
         }
-        const settings = loadSettings()
-        if (settings.lastProjectId === id || Object.hasOwn(settings.sessionByProject ?? {}, id)) {
-          const sessionByProject = { ...settings.sessionByProject }
-          delete sessionByProject[id]
-          saveSettings({ ...settings, sessionByProject, lastProjectId: settings.lastProjectId === id ? null : settings.lastProjectId })
-          const verified = loadSettings()
-          if (verified.lastProjectId === id || Object.hasOwn(verified.sessionByProject ?? {}, id)) {
-            throw new Error('Không dọn được tham chiếu dự án trong cài đặt.')
-          }
-        }
-        removeVerifiedTrashItem(item)
+        return purgeVerifiedTrashItem(item, protection)
       })
+      if (keptAuxiliary) get().toast('info', 'Đã xóa mục Thùng rác', 'Dữ liệu phụ chưa rõ quyền sở hữu được giữ lại.')
       ownedCommittedJournals.delete(id)
       const candidates = get().recovery.candidates.filter(candidate => candidate.projectId !== id)
-      set({ registry: loadRegistry(), settings: loadSettings(), recovery: { candidates, open: get().recovery.open && candidates.length > 0 } })
+      set({ registry: loadRegistry(undefined, true), settings: loadSettings(), recovery: { candidates, open: get().recovery.open && candidates.length > 0 } })
       return true
     } catch (e) { reportError('Xóa thất bại', e); return false }
   },
@@ -606,6 +680,10 @@ export const useApp = create<AppState>((set, get) => ({
   dispatch: (cmd, label) => {
     const st = get()
     if (!st.doc || st.transitionBusy || st.leavePrompt) return false
+    if (st.crosslinkEditor?.composing) {
+      st.toast('warn', finishCompositionMessage)
+      return false
+    }
     if (st.saveStatus === 'conflict') {
       st.toast('warn', 'Đang có xung đột tệp', 'Hãy Tải lại hoặc Lưu thành trước khi chỉnh sửa.')
       return false
@@ -639,23 +717,16 @@ export const useApp = create<AppState>((set, get) => ({
     const selection = cmd.type === 'deleteOnly'
       ? parentId && getTopic(draft, parentId) ? [parentId] : []
       : pruneSelection(draft, st.selection)
-    const keepEditor = st.editor && draft.topics.some((t) => t.id === st.editor!.nodeId) ? st.editor : null
-    if (st.editor && !keepEditor) {
-      if (st._journalTimer) clearTimeout(st._journalTimer)
-      const editor = st.editor
-      const id = st.doc.project_id
-      void writeProjectAuxiliary(st, () => {
-        const journal = readDraftJournal(id)
-        if (journal?.editor_session_id === editor.sessionId) clearDraftJournal(id)
-      })
-    }
-    set({ doc: draft, past, future: [], saveStatus: 'dirty', selection, editor: keepEditor, _journalTimer: keepEditor ? st._journalTimer : null })
+    set({ doc: draft, past, future: [], saveStatus: 'dirty', selection, ...afterDocumentChange(st, draft) })
     get().scheduleAutosave()
     return true
   },
   undo: () => {
+    const current = get()
+    if (!current.doc || current.transitionBusy || current.leavePrompt || current.saveStatus === 'conflict') return
+    if (!current.commitCrosslinkEdit()) return
     const st = get()
-    if (!st.past.length || !st.doc || st.transitionBusy || st.leavePrompt || st.saveStatus === 'conflict') return
+    if (!st.past.length || !st.doc) return
     const entry = st.past[st.past.length - 1]
     const curJson = JSON.stringify(st.doc)
     const restored = JSON.parse(entry.before) as ProjectDocV3
@@ -669,13 +740,16 @@ export const useApp = create<AppState>((set, get) => ({
       future: [...st.future, { label: entry.label, before: entry.before, after: curJson, bytes: entry.bytes }],
       saveStatus: 'dirty',
       selection: pruneSelection(restored, st.selection),
-      editor: st.editor && restored.topics.some((t) => t.id === st.editor!.nodeId) ? st.editor : null,
+      ...afterDocumentChange(st, restored),
     })
     get().scheduleAutosave()
   },
   redo: () => {
+    const current = get()
+    if (!current.future.length || !current.doc || current.transitionBusy || current.leavePrompt || current.saveStatus === 'conflict') return
+    if (!current.commitCrosslinkEdit()) return
     const st = get()
-    if (!st.future.length || !st.doc || st.transitionBusy || st.leavePrompt || st.saveStatus === 'conflict') return
+    if (!st.future.length || !st.doc) return
     const entry = st.future[st.future.length - 1]
     const curJson = JSON.stringify(st.doc)
     const restored = JSON.parse(entry.after) as ProjectDocV3
@@ -688,23 +762,33 @@ export const useApp = create<AppState>((set, get) => ({
       past: [...st.past, { label: entry.label, before: curJson, after: entry.after, bytes: entry.bytes }],
       saveStatus: 'dirty',
       selection: pruneSelection(restored, st.selection),
-      editor: st.editor && restored.topics.some((t) => t.id === st.editor!.nodeId) ? st.editor : null,
+      ...afterDocumentChange(st, restored),
     })
     get().scheduleAutosave()
   },
 
   /* ---------------- save (LOCK-09) ---------------- */
-  saveNow: () => {
+  saveNow: (keepCrosslinkDraft = false) => {
+    const current = get()
+    if (!current.doc || current.leavePrompt) return Promise.resolve({ kind: 'cancelled' as const })
+    if (current.saveStatus === 'conflict') return Promise.resolve({ kind: 'conflict' as const, message: 'Hãy Tải lại hoặc Lưu thành.' })
+    if (isRegistryReadOnly(current)) {
+      const message = 'Danh sách dự án bị lỗi. Bạn vẫn có thể Xuất nội dung.'
+      if (!keepCrosslinkDraft) reportError('Không thể ghi an toàn', message)
+      return Promise.resolve({ kind: 'error' as const, message })
+    }
+    if (!keepCrosslinkDraft && !get().commitCrosslinkEdit()) {
+      return Promise.resolve({ kind: 'cancelled' as const })
+    }
     const st = get()
-    if (!st.doc || st.leavePrompt) return Promise.resolve({ kind: 'cancelled' as const })
-    if (st.saveStatus === 'conflict') return Promise.resolve({ kind: 'conflict' as const, message: 'Hãy Tải lại hoặc Lưu thành.' })
+    if (!st.doc) return Promise.resolve({ kind: 'cancelled' as const })
     if (activeSave) {
       const generation = st.generation
       const raw = JSON.stringify(st.doc)
       if (activeSave.generation === generation && activeSave.raw === raw) return activeSave.promise
       return activeSave.promise.then(result => {
         if (result.kind !== 'saved' || get().generation !== generation) return result
-        return get().saveNow()
+        return get().saveNow(true)
       })
     }
     const snapshot = structuredClone(st.doc)
@@ -714,24 +798,34 @@ export const useApp = create<AppState>((set, get) => ({
     set({ saveStatus: 'saving', _autosaveTimer: null })
     const promise = (async (): Promise<SaveResult> => {
       let journalRaw: string | null = null
-      const r = await persistProject(snapshot, st.persistedRaw, {
+      let journalKey: string | null = null
+      const saveOptions: NonNullable<Parameters<typeof persistProject>[2]> = {
         backupCount: st.settings.backupCount,
-        beforeSave: () => { journalRaw = localStorage.getItem(STORAGE_KEYS.journal(snapshot.project_id)) },
+        legacyDepths: activeProjectIdentity?.id === snapshot.project_id && activeProjectIdentity.generation === generation
+          ? activeProjectIdentity.legacyDepths : undefined,
+        beforeLockedSave: async () => { saveOptions.auxiliaryProtection = await currentAuxiliaryProtection() },
+        beforeSave: () => {
+          journalKey = projectJournalKey(st, snapshot.project_id)
+          journalRaw = journalKey === null ? null : localStorage.getItem(journalKey)
+        },
         identity: { storageEpoch: projectEpoch(st, snapshot.project_id) },
         afterSave: () => {
-          if (!journalRaw || localStorage.getItem(STORAGE_KEYS.journal(snapshot.project_id)) !== journalRaw
+          if (!journalKey || !journalRaw || isAuxiliaryProtected('journal', journalKey, journalRaw, saveOptions.auxiliaryProtection)
+            || localStorage.getItem(journalKey) !== journalRaw
             || get().editor?.draft !== get().editor?.baseText) return
-          const journal = readDraftJournal(snapshot.project_id)
+          const journal = readDraftJournal(snapshot.project_id, journalKey)
           if (!journal) return
           const node = snapshot.topics.find(t => t.id === journal.node_id)
           const savedDraft = node && (journal.field === 'title' ? node.text : node.notes ?? '') === journal.draft_text
           const ownedDraft = ownsCommittedDraft(st, journalRaw) && snapshot.document_revision > journal.base_document_revision
           if (savedDraft || ownedDraft) {
-            clearDraftJournal(snapshot.project_id)
+            clearDraftJournal(snapshot.project_id, journalKey)
             ownedCommittedJournals.delete(snapshot.project_id)
           }
         },
-      })
+       }
+      if (!hasNativeTransferBridge()) delete saveOptions.beforeLockedSave
+      const r = await persistProject(snapshot, st.persistedRaw, saveOptions)
       if (get().generation !== generation) return { kind: 'cancelled' }
       if (r.kind === 'error') {
         if (r.writtenRaw !== undefined) set({ persistedRaw: r.writtenRaw })
@@ -744,10 +838,10 @@ export const useApp = create<AppState>((set, get) => ({
         get().toast('warn', 'Xung đột tệp', r.message)
         return r
       }
-      const stillDirty = JSON.stringify(get().doc) !== raw
-      set({ persistedRaw: r.raw, savedHash: simpleHash(raw), registry: loadRegistry(), saveStatus: stillDirty ? 'dirty' : 'clean', saveError: null })
-      if (stillDirty && get().settings.autosaveEnabled) get().scheduleAutosave()
-      return { kind: 'saved', projectId: snapshot.project_id, revision: snapshot.document_revision, stillDirty }
+      const documentDirty = JSON.stringify(get().doc) !== raw
+      set({ persistedRaw: r.raw, savedHash: simpleHash(raw), registry: loadRegistry(undefined, true), saveStatus: documentDirty ? 'dirty' : 'clean', saveError: null })
+      if (documentDirty && get().settings.autosaveEnabled) get().scheduleAutosave()
+      return { kind: 'saved', projectId: snapshot.project_id, revision: snapshot.document_revision, stillDirty: documentDirty || hasCrosslinkDraft(get()) }
     })().catch((e): SaveResult => {
       if (get().generation === generation) { set({ saveStatus: 'error', saveError: String(e) }); reportError('Lỗi lưu', e) }
       return { kind: 'error', message: String(e) }
@@ -763,7 +857,10 @@ export const useApp = create<AppState>((set, get) => ({
     if (!st.settings.autosaveEnabled || !st.doc || st.transitionBusy || st.leavePrompt) return
     const generation = st.generation
     const timer = setTimeout(() => {
-      if (get().generation === generation && get().saveStatus === 'dirty') void get().saveNow()
+      const current = get()
+      if (current._autosaveTimer !== timer) return
+      set({ _autosaveTimer: null })
+      if (current.settings.autosaveEnabled && current.generation === generation && current.saveStatus === 'dirty' && !nativeCloseAttempt) void current.saveNow(true)
     }, st.settings.autosaveIntervalMs)
     set({ _autosaveTimer: timer })
   },
@@ -776,10 +873,17 @@ export const useApp = create<AppState>((set, get) => ({
   resolveConflictSaveAs: () => requestTransition(async () => {
     const st = get()
     if (!st.doc) return false
-    const copy = { ...structuredClone(st.doc), project_id: uuid(), name: `${st.doc.name} (bản sửa xung đột)`, document_revision: 1 }
+    const copy = { ...structuredClone(st.doc), project_id: uuid(), name: uniqueName(st.doc.name + (st.saveStatus === 'conflict' ? ' (bản sửa xung đột)' : ' (bản sao)'), loadRegistry().map(m => m.name)), document_revision: 1 }
     if (st.editor) {
       const node = getTopic(copy, st.editor.nodeId)
       if (node) { if (st.editor.field === 'title') node.text = st.editor.draft; else node.notes = st.editor.draft }
+    }
+    const draft = st.crosslinkEditor
+    if (draft && hasCrosslinkDraft(st)) {
+      if (draft.composing) throw new Error('Hãy hoàn tất nội dung đang nhập trước khi lưu bản sao.')
+      const link = copy.crosslinks.find(c => c.id === draft.linkId)
+      if (!link || (link.label ?? '') !== draft.base) throw new Error('Nhãn đường nối đã thay đổi. Bản nháp vẫn được giữ.')
+      link.label = draft.text || null
     }
     const ok = await writeCandidate('saveas:' + st.generation, copy, true)
     if (ok) get().toast('success', 'Đã lưu thành bản sao mới', get().doc!.name)
@@ -799,11 +903,14 @@ export const useApp = create<AppState>((set, get) => ({
   },
   setSelection: (ids) => {
     if (get().editor && !get().commitEdit()) return
+    const draft = get().crosslinkEditor
+    if (draft && (ids.length !== 1 || ids[0] !== 'crosslink:' + draft.linkId) && !get().commitCrosslinkEdit()) return
     set({ selection: ids })
   },
   toggleSelection: (id, additive) => {
     const st = get()
     if (st.editor && !st.commitEdit()) return
+    if (st.crosslinkEditor && (additive || id !== 'crosslink:' + st.crosslinkEditor.linkId) && !st.commitCrosslinkEdit()) return
     if (!additive) set({ selection: [id] })
     else set({ selection: st.selection.includes(id) ? st.selection.filter((x) => x !== id) : [...st.selection, id] })
   },
@@ -813,6 +920,7 @@ export const useApp = create<AppState>((set, get) => ({
   setSidebar: (s) => set({ sidebar: s }),
   setInspector: (open, tab) => {
     if ((!open || tab && tab !== get().inspectorTab) && get().editor && !get().commitEdit()) return
+    if (!open && !get().commitCrosslinkEdit()) return
     set({ inspectorOpen: open, inspectorTab: tab ?? get().inspectorTab })
   },
   setMinimap: (v) => set({ minimapOn: v }),
@@ -820,11 +928,12 @@ export const useApp = create<AppState>((set, get) => ({
   setSnap: (v) => set({ snapOn: v }),
   focusBranch: (id) => {
     const st = get()
-    set({ focusRootId: id, cameraBeforeFocus: st.camera })
+    if (!st.doc || !getTopic(st.doc, id)) return
+    set({ focusRootId: id, cameraBeforeFocus: st.cameraBeforeFocus ?? st.camera })
   },
   exitFocus: () => {
     const st = get()
-    set({ focusRootId: null, camera: st.cameraBeforeFocus ?? st.camera })
+    set({ focusRootId: null, cameraBeforeFocus: null, camera: st.cameraBeforeFocus ?? st.camera })
   },
   openSearch: (v) => set({ search: { ...get().search, open: v, index: 0, matches: v ? get().search.matches : [] } }),
   setSearch: (s) => set({ search: { ...get().search, ...s } }),
@@ -832,10 +941,13 @@ export const useApp = create<AppState>((set, get) => ({
     try {
       let settings!: AppSettings
       await withStorageWrite(() => {
-        settings = { ...loadSettings(), ...patch }; saveSettings(settings)
+        settings = normalizeSettings({ ...loadSettings(), ...patch }); saveSettings(settings)
         if (JSON.stringify(loadSettings()) !== JSON.stringify(settings)) throw new Error('Xác thực ghi cài đặt thất bại')
       })
-      set({ settings })
+      const previous = get()
+      if (!settings.autosaveEnabled && previous._autosaveTimer) clearTimeout(previous._autosaveTimer)
+      set({ settings, ...(settings.autosaveEnabled ? {} : { _autosaveTimer: null }) })
+      if (settings.autosaveEnabled && !previous.settings.autosaveEnabled && previous.saveStatus === 'dirty') get().scheduleAutosave()
       if (patch.appearance) applyAppearance(settings.appearance)
       if (patch.reduceMotion !== undefined) applyReduceMotion(settings.reduceMotion)
       return true
@@ -847,7 +959,7 @@ export const useApp = create<AppState>((set, get) => ({
     const patch: Partial<AppSettings> =
       group === 'general' ? { appearance: d.appearance, reduceMotion: d.reduceMotion, helpTooltips: d.helpTooltips }
       : group === 'map' ? { defaultLayout: d.defaultLayout, defaultTheme: d.defaultTheme }
-      : group === 'canvas' ? { gridVisible: d.gridVisible, gridSpacing: d.gridSpacing, snapToGrid: d.snapToGrid, minimapDefault: d.minimapDefault }
+      : group === 'canvas' ? { gridVisible: d.gridVisible, gridSpacing: d.gridSpacing, snapToGrid: d.snapToGrid, minimapDefault: d.minimapDefault, eraserRadius: d.eraserRadius }
       : { autosaveEnabled: d.autosaveEnabled, autosaveIntervalMs: d.autosaveIntervalMs, backupCount: d.backupCount, draftJournalEnabled: d.draftJournalEnabled }
     if (await get().setSettings(patch)) st.toast('info', 'Đã đặt lại nhóm cài đặt')
   },
@@ -893,26 +1005,85 @@ export const useApp = create<AppState>((set, get) => ({
       }
       if (!ok) { set({ _journalTimer: null }); return false }
     }
+    if (final === baseText) clearEditorJournal(st)
     set({ editor: null, _journalTimer: null })
     return true
   },
   cancelEdit: () => {
     const st = get()
-    if (st._journalTimer) clearTimeout(st._journalTimer)
-    if (st.doc && st.editor) {
-      const { project_id: id } = st.doc
-      const editor = st.editor
-      void writeProjectAuxiliary(st, () => {
-        const j = readDraftJournal(id)
-        if (j?.editor_session_id === editor.sessionId) clearDraftJournal(id)
-      })
-    }
+    clearEditorJournal(st)
     set({ editor: null, _journalTimer: null })
+  },
+  updateCrosslinkDraft: (id, text, composing) => {
+    const st = get()
+    if (!st.doc || st.transitionBusy || st.leavePrompt || nativeCloseAttempt) return
+    if (st.crosslinkEditor && st.crosslinkEditor.linkId !== id && !st.commitCrosslinkEdit()) return
+    const current = get()
+    const link = current.doc?.crosslinks.find(c => c.id === id)
+    if (!link || !current.doc) return
+    const draft = current.crosslinkEditor ?? { sessionId: uuid(), projectId: current.doc.project_id,
+      generation: current.generation, linkId: id, base: link.label ?? '', text: '', composing: false }
+    set({ crosslinkEditor: { ...draft, text, composing: composing ?? draft.composing } })
+    return draft.sessionId
+  },
+  finishCrosslinkComposition: (sessionId, text) => {
+    const st = get()
+    const draft = st.crosslinkEditor
+    if (!draft?.composing || draft.sessionId !== sessionId || draft.projectId !== st.doc?.project_id
+      || draft.generation !== st.generation || !st.doc.crosslinks.some(link => link.id === draft.linkId)) return
+    const completed = { ...draft, text, composing: false }
+    if (nativeCloseAttempt) {
+      if (nativeCloseAttempt.state.crosslinkEditor === draft) nativeCloseAttempt.finishedComposition = completed
+      return
+    }
+    set({ crosslinkEditor: completed })
+  },
+  commitCrosslinkEdit: (nativeClosing = false) => {
+    const st = get(), draft = st.crosslinkEditor
+    if (!draft) return true
+    if (st.transitionBusy || st.leavePrompt || nativeCloseAttempt && !nativeClosing) return false
+    if (draft.composing) {
+      if (!nativeClosing) st.toast('warn', finishCompositionMessage)
+      return false
+    }
+    if (draft.text !== draft.base) {
+      const link = st.doc?.crosslinks.find(c => c.id === draft.linkId)
+      if (draft.generation !== st.generation || draft.projectId !== st.doc?.project_id || !link || (link.label ?? '') !== draft.base) {
+        st.toast('warn', 'Nhãn đường nối đã thay đổi', 'Bản nháp vẫn được giữ để bạn kiểm tra.')
+        return false
+      }
+      if (!st.dispatch({ type: 'modifyCrosslink', id: link.id, before: { label: link.label }, after: { label: draft.text || null } }, 'Nhãn nối')) return false
+    }
+    if (get().crosslinkEditor?.sessionId === draft.sessionId) set({ crosslinkEditor: null })
+    return true
+  },
+  cancelCrosslinkEdit: id => {
+    if (!get().leavePrompt && !nativeCloseAttempt && get().crosslinkEditor?.linkId === id) set({ crosslinkEditor: null })
   },
 
   /* ---------------- dialogs ---------------- */
   setImportOpen: (v) => set({ importOpen: v }),
-  openExport: (scopeRootId) => set({ exportOpen: { open: true, optionsRevision: null, scopeRootId: scopeRootId ?? null } }),
+  openExport: (scopeRootId) => {
+    const current = get()
+    if (!current.doc || current.transitionBusy || current.leavePrompt || nativeCloseAttempt) return
+    const conflict = current.saveStatus === 'conflict'
+    if (!conflict && !current.commitCrosslinkEdit()) return
+    const { doc, generation, crosslinkEditor } = get()
+    if (!doc) return
+    const snapshot = structuredClone(doc)
+    const draft = conflict ? crosslinkEditor : null
+    let pendingLabel = false
+    if (draft && (draft.composing || draft.text !== draft.base)) {
+      const link = snapshot.crosslinks.find(link => link.id === draft.linkId)
+      if (!draft.composing && draft.generation === generation && draft.projectId === doc.project_id
+        && link && (link.label ?? '') === draft.base) {
+        link.label = draft.text || null
+      } else {
+        pendingLabel = true
+      }
+    }
+    set({ exportOpen: { open: true, scopeRootId: scopeRootId ?? null, generation, source: doc, draft, conflict, snapshot, pendingLabel } })
+  },
   closeExport: () => set({ exportOpen: null }),
   setSettingsOpen: (v) => set({ settingsOpen: v }),
   setShortcutsOpen: (v) => set({ shortcutsOpen: v }),
@@ -922,58 +1093,67 @@ export const useApp = create<AppState>((set, get) => ({
     const c = st.recovery.candidates[i]
     if (!c) return
     try {
-      if (c.draft) await withStorageWrite(() => {
-        assertProjectNotRestoring(c.projectId)
-        if (JSON.stringify(readDraftJournal(c.projectId)) === JSON.stringify(c.draft)) clearDraftJournal(c.projectId)
+      if (c.draft) await withStorageWrite(async () => {
+        const protection = hasNativeTransferBridge() ? await readTransferRecoveryProtection() : undefined
+        if (protection?.unavailable) throw new Error('Chưa đọc được bằng chứng Transfer. Hãy thử lại.')
+        assertProjectNotRestoring(c.projectId, protection)
+        if (!isRecoveryProtected(c, protection) && JSON.stringify(readDraftJournal(c.projectId, c.journalKey)) === JSON.stringify(c.draft)) clearDraftJournal(c.projectId, c.journalKey)
       })
       const candidates = get().recovery.candidates.filter(candidate => candidate !== c)
       set({ recovery: { open: candidates.length > 0, candidates } })
     } catch (error) { reportError('Không thể bỏ qua dữ liệu khôi phục', error) }
   },
-  applyRecovery: (i, asCopy) => requestTransition(async () => {
+  applyRecovery: (i, asCopy) => {
     const c = get().recovery.candidates[i]
-    if (!c) return false
-    const copy = asCopy || c.kind === 'backup'
-    const doc = structuredClone(c.doc)
-    if (!copy && (!c.baseRaw || c.draft?.base_field_value === undefined)) {
-      get().toast('warn', 'Hãy khôi phục thành bản sao', 'Không xác minh được bản nền của bản nháp.')
-      return false
-    }
-    if (asCopy || c.kind === 'backup') { doc.project_id = uuid(); doc.name += ' (khôi phục)' }
-    if (c.draft) {
-      const node = getTopic(doc, c.draft.node_id)
-      if (!node) throw new Error('Node của bản nháp không còn tồn tại')
-      if (!copy && (c.draft.field === 'title' ? node.text : node.notes ?? '') !== c.draft.base_field_value) {
-        get().toast('warn', 'Hãy khôi phục thành bản sao', 'Nội dung gốc đã thay đổi.')
+    return requestTransition(async () => {
+      if (!c || !get().recovery.candidates.includes(c)) return false
+      const copy = asCopy || c.kind === 'backup'
+      const doc = structuredClone(c.doc)
+      if (!copy && (!c.baseRaw || c.draft?.base_field_value === undefined)) {
+        get().toast('warn', 'Hãy khôi phục thành bản sao', 'Không xác minh được bản nền của bản nháp.')
         return false
       }
-      if (c.draft.field === 'title') node.text = c.draft.draft_text
-      else node.notes = c.draft.draft_text
-    }
-    const key = 'recovery:' + c.projectId + ':' + (c.draft?.timestamp ?? c.timestamp) + ':' + (copy ? 'copy' : 'source')
-    const pending = pendingCandidates.get(key)
-    doc.document_revision += 1
-    doc.updated_at = pending?.doc.updated_at ?? new Date().toISOString()
-    const verifySource = () => {
-      assertProjectNotRestoring(c.projectId)
-      if (c.draft && JSON.stringify(readDraftJournal(c.projectId)) !== JSON.stringify(c.draft)
-        || c.kind === 'backup' && localStorage.getItem(STORAGE_KEYS.backup(c.projectId)) === null) {
-        throw new Error('Nguồn khôi phục đã thay đổi hoặc bị xóa.')
+      if (asCopy || c.kind === 'backup') { doc.project_id = uuid(); doc.name += ' (khôi phục)' }
+      if (c.draft) {
+        const node = getTopic(doc, c.draft.node_id)
+        if (!node) throw new Error('Node của bản nháp không còn tồn tại')
+        if (!copy && (c.draft.field === 'title' ? node.text : node.notes ?? '') !== c.draft.base_field_value) {
+          get().toast('warn', 'Hãy khôi phục thành bản sao', 'Nội dung gốc đã thay đổi.')
+          return false
+        }
+        if (c.draft.field === 'title') node.text = c.draft.draft_text
+        else node.notes = c.draft.draft_text
       }
-    }
-    if (!await writeCandidate(key, doc, true, true, copy ? null : c.baseRaw!, verifySource)) return false
-    await withStorageWrite(() => {
-      const j = readDraftJournal(c.projectId)
-      const meta = loadRegistry().find(item => item.id === c.projectId)
-      if (c.draft && !isTrashRestorePending(c.projectId, meta?.storageEpoch)
-        && JSON.stringify(j) === JSON.stringify(c.draft)) clearDraftJournal(c.projectId)
+      const key = JSON.stringify(['recovery', c.projectId, c.sourceEpoch, c.journalKey, c.backupKey, c.backupDigest, c.draft?.timestamp ?? c.timestamp, copy])
+      const pending = pendingCandidates.get(key)
+      doc.document_revision += 1
+      doc.updated_at = pending?.doc.updated_at ?? new Date().toISOString()
+      let protection: TransferRecoveryProtection | undefined
+      let verifiedJournal: string | null = null
+      const journalKey = c.journalKey ?? STORAGE_KEYS.journal(c.projectId)
+      const beforeSave = () => {
+        assertProjectNotRestoring(c.projectId, protection)
+        if (isRecoveryProtected(c, protection) || !recoveryBackupStillExists(c, protection)
+          || c.draft && JSON.stringify(readDraftJournal(c.projectId, journalKey)) !== JSON.stringify(c.draft)) {
+          throw new Error('Nguồn khôi phục đã thay đổi hoặc bị xóa.')
+        }
+        verifiedJournal = c.draft ? localStorage.getItem(journalKey) : null
+      }
+      const beforeLockedSave = hasNativeTransferBridge() ? async () => {
+        protection = await readTransferRecoveryProtection()
+      } : undefined
+      const afterSave = () => {
+        // This is the same locked operation that verified the journal before saving.
+        if (verifiedJournal !== null && localStorage.getItem(journalKey) === verifiedJournal) clearDraftJournal(c.projectId, journalKey)
+      }
+      if (!await writeCandidate(key, doc, true, true, copy ? null : c.baseRaw!, { beforeSave, beforeLockedSave, afterSave })) return false
+      pendingCandidates.delete(key)
+      const candidates = get().recovery.candidates.filter(candidate => candidate !== c)
+      set({ recovery: { open: candidates.length > 0, candidates } })
+      get().toast('success', 'Đã khôi phục dự án', get().doc!.name)
+      return true
     })
-    pendingCandidates.delete(key)
-    const candidates = get().recovery.candidates.filter((_, index) => index !== i)
-    set({ recovery: { open: candidates.length > 0, candidates } })
-    get().toast('success', 'Đã khôi phục dự án', get().doc!.name)
-    return true
-  }),
+  },
   setConfirm: (c) => set({ confirm: c }),
   setLayoutPicker: (v) => set({ layoutPickerOpen: v }),
   setThemePicker: (v) => set({ themePickerOpen: v }),
@@ -993,23 +1173,14 @@ export const useApp = create<AppState>((set, get) => ({
   addNode: (parentId, text, opts) => {
     const st = get()
     if (!st.doc) return null
-    // parentId === null luôn hiểu là "thêm con cho Chủ đề trung tâm" (nhất quán
-    // với addChildToSelection và với bước tra cứu ID bên dưới).
-    const targetPid = parentId ?? st.doc.central_topic_id
-    const cmd = cmdBuilders.addChild(st.doc, targetPid, text ?? 'Chủ đề mới', opts?.index ?? null)
-    const ok = st.dispatch(cmd, 'Thêm chủ đề')
-    if (ok) {
-      // QUAN TRỌNG: dùng get().doc (state mới sau dispatch) chứ không phải st.doc (stale).
-      const fresh = get().doc!
-      const kids = childrenOf(fresh, targetPid)
-      return kids[kids.length - 1]?.id ?? null
-    }
-    return null
+    const target = parentId ?? st.doc.central_topic_id
+    const cmd = cmdBuilders.addChild(st.doc, target, text ?? 'Chủ đề mới', opts?.index ?? null)
+    return cmd.type === 'addTopic' && st.dispatch(cmd, 'Thêm chủ đề') ? cmd.topic.id : null
   },
   addChildToSelection: () => {
     const st = get()
     if (!st.doc) return
-    const target = st.selection[0] ?? st.doc.central_topic_id
+    const target = st.selection.find(id => getTopic(st.doc!, id)) ?? st.doc.central_topic_id
     const id = get().addNode(target)
     if (id) {
       set({ selection: [id] })
@@ -1019,7 +1190,8 @@ export const useApp = create<AppState>((set, get) => ({
   addSiblingToSelection: (before) => {
     const st = get()
     if (!st.doc || !st.selection[0]) { get().addChildToSelection(); return }
-    const refId = st.selection[0]
+    const refId = st.selection.find(id => getTopic(st.doc!, id))
+    if (!refId) { st.addChildToSelection(); return }
     const cmd = cmdBuilders.addSibling(st.doc, refId, before)
     if (cmd && cmd.type === 'addTopic') {
       if (st.dispatch(cmd, 'Thêm chủ đề ngang hàng')) {
@@ -1038,10 +1210,14 @@ export const useApp = create<AppState>((set, get) => ({
   deleteSelection: () => {
     const st = get()
     if (!st.doc || !st.selection.length) return
-    const total = st.selection.reduce((a, id) => a + (getTopic(st.doc!, id) ? subtreeSize(st.doc!, id) : 0), 0)
+    const ids = [...st.selection]
+    const total = deletionIds(st.doc, ids).size
+    if (!total) return
     const run = () => {
-      const ok = get().dispatch({ type: 'deleteTopics', ids: [...st.selection] }, 'Xóa chủ đề')
+      if (get().doc !== st.doc || get().generation !== st.generation) return false
+      const ok = get().dispatch({ type: 'deleteTopics', ids }, 'Xóa chủ đề')
       if (ok) set({ selection: [] })
+      return ok
     }
     if (total > 20) {
       st.setConfirm({ message: `Xóa ${total} node?`, detail: 'Thao tác có thể hoàn tác bằng Ctrl+Z.', danger: true, onOk: run })
@@ -1057,7 +1233,7 @@ export const useApp = create<AppState>((set, get) => ({
       return
     }
     let resolvedPositions: Record<string, { x: number; y: number }> | undefined
-    if (st.doc.layout.kind === 'freeform' && typeof document !== 'undefined') {
+    if (isManualLayout(st.doc.layout.kind) && typeof document !== 'undefined') {
       const pos = buildScene(st.doc).layoutResult.pos
       resolvedPositions = {}
       pos.forEach((b, id) => { resolvedPositions![id] = { x: b.x, y: b.y } })
@@ -1079,7 +1255,7 @@ const ownedCommittedJournals = new Map<string, { raw: string; generation: number
 const draftWrites = new Map<string, Promise<boolean>>()
 type PendingDraftWrite = { id: string; generation: number; epoch?: string; preserveForeign: boolean }
 const pendingDraftWrites = new Set<PendingDraftWrite>()
-let activeProjectIdentity: { id: string; generation: number; epoch?: string; initialEpochRaw?: string } | undefined
+let activeProjectIdentity: { id: string; generation: number; epoch?: string; initialEpochRaw?: string; registryReadOnly?: boolean; legacyDepths?: Map<string, number> } | undefined
 
 export function captureProjectRenameTarget({ id, storageEpoch }: Pick<ProjectMeta, 'id' | 'storageEpoch'>): ProjectRenameTarget {
   const target: ProjectRenameTarget = { id, storageEpoch }
@@ -1099,7 +1275,9 @@ async function setRecentVisibility(id: string, hidden: boolean, active?: { gener
     const registry = loadRegistry()
     const entry = registry.find(meta => meta.id === id)
     if (isTrashRestorePending(id, entry?.storageEpoch)) throw new Error(pendingTrashRestoreMessage)
-    if (!entry || projectRaw(id) === null) throw new Error('Dự án không còn tồn tại.')
+    const raw = projectRaw(id)
+    if (!entry || raw === null) throw new Error('Dự án không còn tồn tại.')
+    assertRegistryTarget(id, readStoredProject(raw, id))
     if (active) {
       const state = useApp.getState()
       if (state.transitionBusy || state.leavePrompt || state.generation !== active.generation || entry.storageEpoch !== active.epoch) {
@@ -1109,46 +1287,19 @@ async function setRecentVisibility(id: string, hidden: boolean, active?: { gener
     }
     const { recentHidden, ...visible } = entry
     const updated = hidden ? { ...visible, recentHidden: true } : { ...visible, lastOpened: new Date().toISOString() }
-    saveRegistry(hidden ? registry.map(meta => meta.id === id ? updated : meta) : [updated, ...registry.filter(meta => meta.id !== id)])
-    if (JSON.stringify(loadRegistry().find(meta => meta.id === id)) !== JSON.stringify(updated)) {
+    upsertMeta(updated, hidden)
+    if (JSON.stringify(rawRegistryEntry(id)) !== JSON.stringify(updated)) {
       throw new Error('Không xác thực được thay đổi danh sách gần đây.')
     }
   })
-  useApp.setState({ registry: loadRegistry() })
+  useApp.setState({ registry: loadRegistry(undefined, true) })
 }
 
 const pendingTrashRestoreMessage = 'Dự án đang khôi phục. Hãy hoàn tất trong Thùng rác.'
 
-function matchesTrashSource(item: TrashItem, meta: ProjectMeta) {
-  const doc = item.doc
-  return (item.sourceStorageEpoch === undefined || item.sourceStorageEpoch === (meta.storageEpoch ?? null))
-    && meta.id === doc.project_id && meta.name === doc.name && meta.createdAt === doc.created_at
-    && meta.updatedAt === doc.updated_at && meta.revision === doc.document_revision && meta.nodeCount === doc.topics.length
-}
-
-function assertProjectNotRestoring(id: string) {
+function assertProjectNotRestoring(id: string, protection?: TransferRecoveryProtection) {
   const meta = loadRegistry().find(item => item.id === id)
-  if (isTrashRestorePending(id, meta?.storageEpoch)) throw new Error(pendingTrashRestoreMessage)
-}
-
-function trashCandidate(item: TrashItem, restoreId: string) {
-  const doc = { ...structuredClone(item.doc), project_id: restoreId }
-  if (restoreId !== item.id) doc.name += ' (khôi phục)'
-  return doc
-}
-
-function updateVerifiedTrashItem(item: TrashItem, update: TrashItem): TrashItem {
-  saveTrashList(trashList().map(other => isSameTrashItem(other, item) ? update : other))
-  const saved = trashList().find(other => isSameTrashItem(other, item))
-  if (JSON.stringify(saved) !== JSON.stringify(update)) throw new Error('Không xác thực được phiên khôi phục.')
-  return update
-}
-
-function removeVerifiedTrashItem(item: TrashItem) {
-  const current = trashList().find(other => other.id === item.id)
-  if (!isSameTrashItem(current, item)) throw new Error('Mục trong thùng rác đã thay đổi.')
-  removeFromTrash(item.id)
-  if (trashList().some(other => other.id === item.id)) throw new Error('Không xác thực được việc cập nhật thùng rác.')
+  if (isTrashRestorePending(id, meta?.storageEpoch, protection)) throw new Error(pendingTrashRestoreMessage)
 }
 
 function projectEpoch(st: AppState, id: string): string | undefined {
@@ -1158,28 +1309,62 @@ function projectEpoch(st: AppState, id: string): string | undefined {
   return st.registry.find(meta => meta.id === id)?.storageEpoch
 }
 
-async function writeProjectAuxiliary(st: AppState, write: () => void): Promise<boolean> {
+function isRegistryReadOnly(st: AppState): boolean {
+  const identity = activeProjectIdentity
+  return !!st.doc && !!identity?.registryReadOnly && identity.id === st.doc.project_id && identity.generation === st.generation
+}
+
+function isUntouchedRegistryReadOnly(st: AppState): boolean {
+  if (!st.doc || !isRegistryReadOnly(st) || st.saveStatus === 'conflict' || st.editor || st.crosslinkEditor
+    || activeSave?.generation === st.generation || draftWrites.has(st.doc.project_id)) return false
+  try {
+    return !!st.persistedRaw && st.persistedRaw === projectRaw(st.doc.project_id)
+      && JSON.stringify(JSON.parse(st.persistedRaw)) === JSON.stringify(st.doc)
+  } catch { return false }
+}
+
+function currentAuxiliaryProtection() {
+  return hasNativeTransferBridge() ? readTransferRecoveryProtection() : undefined
+}
+
+function projectJournalKey(st: AppState, id: string) {
+  return st.doc?.project_id === id ? auxiliaryKeyForWrite('journal', st.doc, projectEpoch(st, id)) : STORAGE_KEYS.journal(id)
+}
+
+function readProjectJournalRaw(st: AppState, id: string) {
+  const key = projectJournalKey(st, id)
+  return key === null ? null : localStorage.getItem(key)
+}
+
+async function writeProjectAuxiliary(st: AppState, write: (protection?: TransferRecoveryProtection) => void, canWrite?: (protection?: TransferRecoveryProtection) => boolean): Promise<boolean> {
   const doc = st.doc
-  if (!doc) return false
+  if (!doc || isRegistryReadOnly(st)) return false
   const id = doc.project_id
   const epoch = projectEpoch(st, id)
   try {
-    return await withStorageWrite(() => {
+    return await withStorageWrite(async () => {
+      const protection = hasNativeTransferBridge() ? await readTransferRecoveryProtection() : undefined
+      if (canWrite && !canWrite(protection)) return false
       const raw = projectRaw(id)
+      assertRegistryTarget(id, doc)
       const meta = loadRegistry().find(item => item.id === id)
-      if (raw === null || meta?.storageEpoch !== epoch || isTrashRestorePending(id, meta?.storageEpoch)) return false
+      if (raw === null || meta?.storageEpoch !== epoch || isTrashRestorePending(id, meta?.storageEpoch, protection)) return false
       if (!epoch && raw !== st.persistedRaw && readStoredProject(raw, id)?.created_at !== doc.created_at) return false
-      write()
+      write(protection)
       return true
     })
   } catch { return false }
+}
+
+function transferHoldsSession(id: string, protection?: TransferRecoveryProtection): boolean {
+  return !!protection && isTransferSessionProtected(id, protection)
 }
 
 function writeCamera(st: AppState, camera: AppState['camera']) {
   if (!st.doc) return Promise.resolve(false)
   const id = st.doc.project_id
   const storageEpoch = projectEpoch(st, id)
-  return writeProjectAuxiliary(st, () => saveSession(id, { camera, storageEpoch }))
+  return writeProjectAuxiliary(st, () => saveSession(id, { camera, storageEpoch }), protection => !transferHoldsSession(id, protection))
 }
 
 function ownsCommittedDraft(st: AppState, raw: string) {
@@ -1187,6 +1372,38 @@ function ownsCommittedDraft(st: AppState, raw: string) {
   if (!id) return false
   const committed = ownedCommittedJournals.get(id)
   return committed?.raw === raw && committed.generation === st.generation && committed.epoch === projectEpoch(st, id)
+}
+
+function clearEditorJournal(st: AppState) {
+  if (st._journalTimer) clearTimeout(st._journalTimer)
+  if (!st.doc || !st.editor) return
+  const id = st.doc.project_id
+  const owner = st.editor.sessionId
+  const write = writeProjectAuxiliary(st, protection => {
+    const key = projectJournalKey(st, id)
+    if (key === null) return
+    const raw = localStorage.getItem(key)
+    if (raw && !isAuxiliaryProtected('journal', key, raw, protection) && readDraftJournal(id, key)?.editor_session_id === owner
+      && localStorage.getItem(key) === raw) clearDraftJournal(id, key)
+  })
+  draftWrites.set(id, write)
+  void write.then(() => { if (draftWrites.get(id) === write) draftWrites.delete(id) })
+}
+
+function afterDocumentChange(st: AppState, doc: ProjectDocV3): Partial<AppState> {
+  const patch: Partial<AppState> = {}
+  if (st.crosslinkEditor && !doc.crosslinks.some(link => link.id === st.crosslinkEditor?.linkId)) patch.crosslinkEditor = null
+  if (st.editor && !getTopic(doc, st.editor.nodeId)) {
+    clearEditorJournal(st)
+    patch.editor = null
+    patch._journalTimer = null
+  }
+  if (st.focusRootId && !getTopic(doc, st.focusRootId)) {
+    patch.focusRootId = null
+    patch.camera = st.cameraBeforeFocus ?? st.camera
+    patch.cameraBeforeFocus = null
+  }
+  return patch
 }
 
 function scheduleEditorDraft(st: AppState, preserveForeign = false) {
@@ -1202,20 +1419,30 @@ function scheduleEditorDraft(st: AppState, preserveForeign = false) {
       journal_schema_version: 1, editor_session_id: editor.sessionId, project_id: doc.project_id,
       node_id: editor.nodeId, field: editor.field, base_document_revision: doc.document_revision,
       base_field_value: editor.baseText, draft_text: editor.draft, timestamp: new Date().toISOString(),
-    }, false, preserveForeign)
+    }, false, preserveForeign, true)
   }, 500)
   useApp.setState({ _journalTimer: timer })
 }
 
-function enqueueDraft(st: AppState, journal: DraftJournalRecord, committed = false, preserveForeign = false) {
+function enqueueDraft(st: AppState, journal: DraftJournalRecord, committed = false, preserveForeign = false, requireLiveEditor = false) {
   const id = journal.project_id
+  journal = { ...journal, project_created_at: st.doc?.created_at }
   const epoch = projectEpoch(st, id)
   const entry: PendingDraftWrite = { id, generation: st.generation, epoch, preserveForeign }
   if (nativeCloseAttempt && closeMatchesDraft(nativeCloseAttempt, entry)) entry.preserveForeign = true
   pendingDraftWrites.add(entry)
-  const write = writeProjectAuxiliary(st, () => {
+  const write = writeProjectAuxiliary(st, protection => {
+    if (!st.doc) return
+    const key = auxiliaryKeyForWrite('journal', st.doc, epoch, protection)
+    if (key === null) return
+    if (isAuxiliaryProtected('journal', key, localStorage.getItem(key), protection)) return
+    // Explicit commits may queue behind the editor closing. Debounced writes belong to the live draft.
+    if (requireLiveEditor && !entry.preserveForeign) {
+      const current = useApp.getState().editor
+      if (!current || current.sessionId !== journal.editor_session_id || current.draft !== journal.draft_text) return
+    }
     if (entry.preserveForeign) {
-      const current = localStorage.getItem(STORAGE_KEYS.journal(id))
+      const current = localStorage.getItem(key)
       if (current !== null && !closeOwnsDraft(st, current)) {
         const attempt = nativeCloseAttempt
         if (attempt && closeMatchesDraft(attempt, entry)
@@ -1223,10 +1450,10 @@ function enqueueDraft(st: AppState, journal: DraftJournalRecord, committed = fal
         return
       }
     }
-    writeDraftJournal(journal)
+    writeDraftJournal(journal, key)
     if (committed) {
       const raw = JSON.stringify(journal)
-      if (localStorage.getItem(STORAGE_KEYS.journal(id)) === raw) {
+      if (localStorage.getItem(key) === raw) {
         ownedCommittedJournals.set(id, { raw, generation: st.generation, epoch })
       }
     }
@@ -1238,13 +1465,23 @@ function enqueueDraft(st: AppState, journal: DraftJournalRecord, committed = fal
   })
 }
 const pendingCandidates = new Map<string, { doc: ProjectDocV3; raw: string | null }>()
-const verifiedNativeWrites = new Map<string, { projectId: string; candidateRaw: string; verifiedRaw: string }>()
+const verifiedNativeWrites = new Map<string, NativeComparisonOptions & { projectId: string; candidateRaw: string; proof: NativeOpenProof }>()
 
 function reportError(title: string, error: unknown) {
   useApp.getState().toast('error', title, error instanceof Error ? error.message : String(error))
 }
-function hasUnsaved(st: AppState): boolean {
-  return !!st.doc && (st.saveStatus !== 'clean' || !!st.editor && st.editor.draft !== st.editor.baseText)
+export function hasCrosslinkDraft(st: AppState): boolean {
+  const draft = st.crosslinkEditor
+  return !!draft && draft.generation === st.generation && draft.projectId === st.doc?.project_id
+    && (draft.text !== draft.base || draft.composing)
+}
+export function isExportSnapshotCurrent(st: AppState, state: ExportDialogState): boolean {
+  return st.exportOpen === state && st.generation === state.generation && st.doc === state.source
+    && (st.saveStatus === 'conflict') === state.conflict && st.crosslinkEditor === state.draft
+}
+
+export function hasUnsaved(st: AppState): boolean {
+  return !!st.doc && (st.saveStatus !== 'clean' || !!st.editor && st.editor.draft !== st.editor.baseText || hasCrosslinkDraft(st))
 }
 function flushCameraSession() {
   if (_camSaveTimer) clearTimeout(_camSaveTimer)
@@ -1263,38 +1500,52 @@ function stopProjectTimers() {
 function deactivate() {
   stopProjectTimers()
   activeProjectIdentity = undefined
-  useApp.setState(st => ({ doc: null, editor: null, exportOpen: null, generation: st.generation + 1, persistedRaw: null, savedHash: null, saveStatus: 'none', saveError: null, past: [], future: [], selection: [], focusRootId: null, _autosaveTimer: null, _journalTimer: null, _unwatch: null }))
+  useApp.setState(st => ({ doc: null, editor: null, crosslinkEditor: null, exportOpen: null, generation: st.generation + 1, persistedRaw: null, savedHash: null, saveStatus: 'none', saveError: null, past: [], future: [], selection: [], focusRootId: null, cameraBeforeFocus: null, _autosaveTimer: null, _journalTimer: null, _unwatch: null }))
 }
-function activate(doc: ProjectDocV3, raw: string) {
+function activate(doc: ProjectDocV3, raw: string, registryReadOnly = false, protection?: TransferRecoveryProtection) {
   assertUniqueTopicIds(doc.topics)
   const previous = useApp.getState()
-  const registry = loadRegistry()
-  const epoch = registry.find(meta => meta.id === doc.project_id)?.storageEpoch
+  const registry = loadRegistry(undefined, true)
+  const metadata = registry.find(meta => meta.id === doc.project_id)
+  const epoch = metadata?.storageEpoch
   const sameId = previous.doc?.project_id === doc.project_id
   const previousEpoch = sameId ? projectEpoch(previous, doc.project_id) : undefined
   const sameProject = sameId && previousEpoch === epoch && (epoch !== undefined || previous.persistedRaw === raw)
   stopProjectTimers()
-  const session = loadSession(doc.project_id)
+  const session = loadUnprotectedSession(doc.project_id, protection)
   const storedCamera = session && (session.storageEpoch === undefined
-    ? !sameId || sameProject
+    ? !metadata?.ignoreLegacyAuxiliary && (!sameId || sameProject)
     : session.storageEpoch === epoch) ? session.camera : undefined
   const camera = [sameProject && previous.cameraReady ? previous.camera : undefined, storedCamera]
     .find(value => value && [value.x, value.y, value.zoom].every(Number.isFinite) && value.zoom >= 0.1 && value.zoom <= 4)
-  activeProjectIdentity = { id: doc.project_id, generation: previous.generation + 1, epoch }
-  useApp.setState(st => ({ doc: structuredClone(doc), generation: st.generation + 1, persistedRaw: raw, savedHash: simpleHash(raw), saveStatus: 'clean', saveError: null, settings: loadSettings(), registry, editor: null, exportOpen: null, past: [], future: [], selection: [], focusRootId: null, camera: camera ?? { x: 0, y: 0, zoom: 1 }, cameraReady: !!camera, search: { ...st.search, open: false, matches: [] }, _autosaveTimer: null, _journalTimer: null }))
+  // An Undo may restore the validated legacy depth even after a shallower revision has been saved.
+  const legacyDepths = new Map([...topicDepths(doc.topics, doc.central_topic_id)].filter(([, depth]) => depth >= LIMITS.depth))
+  activeProjectIdentity = { id: doc.project_id, generation: previous.generation + 1, epoch, registryReadOnly, legacyDepths: legacyDepths.size ? legacyDepths : undefined }
+  useApp.setState(st => ({ doc: structuredClone(doc), generation: st.generation + 1, persistedRaw: raw, savedHash: simpleHash(raw), saveStatus: 'clean', saveError: null, settings: loadSettings(), registry, editor: null, crosslinkEditor: null, exportOpen: null, past: [], future: [], selection: [], focusRootId: null, cameraBeforeFocus: null, camera: camera ?? { x: 0, y: 0, zoom: 1 }, cameraReady: !!camera, search: { ...st.search, open: false, matches: [] }, _autosaveTimer: null, _journalTimer: null }))
   useApp.getState()._startWatch()
 }
-async function openStored(id: string, opened: boolean): Promise<boolean> {
-  const open = (canWrite: boolean) => {
-    assertProjectNotRestoring(id)
+async function openStored(id: string, opened: boolean, registryUnavailable = false): Promise<boolean> {
+  const open = async (canWrite: boolean) => {
+    const openingState = useApp.getState()
+    const expectedRaw = projectRaw(id)
+    const expectedEpoch = loadRegistry().find(meta => meta.id === id)?.storageEpoch
+    const protection = hasNativeTransferBridge() ? await readTransferRecoveryProtection() : undefined
+    const current = useApp.getState()
+    if (current.generation !== openingState.generation || current.doc !== openingState.doc || current.editor !== openingState.editor
+      || projectRaw(id) !== expectedRaw || loadRegistry().find(meta => meta.id === id)?.storageEpoch !== expectedEpoch) {
+      throw new Error('Dự án hoặc phiên đang làm việc đã thay đổi trong lúc mở.')
+    }
+    assertProjectNotRestoring(id, protection)
     const raw = projectRaw(id)
     if (!raw) throw new Error('Dự án không tồn tại hoặc đã bị xóa')
+    if (loadRegistry().find(meta => meta.id === id)?.pendingNativeOpen) throw new Error('Hãy mở lại tệp V3 để hoàn tất lần nhập.')
     const doc = readStoredProject(raw, id)
     if (!doc) throw new Error('Dữ liệu dự án không hợp lệ')
+    if (!registryUnavailable) assertRegistryTarget(id, doc)
     const before = canWrite ? loadRegistry().find(meta => meta.id === id) : undefined
     if (canWrite) writeAndVerifyMetadata(doc, true, () => {}, opened)
     const generation = useApp.getState().generation + 1
-    activate(doc, raw)
+    activate(doc, raw, registryUnavailable, protection)
     const identity = activeProjectIdentity
     const st = useApp.getState()
     if (before && before.storageEpoch === undefined && identity?.id === id && identity.epoch !== undefined
@@ -1303,15 +1554,18 @@ async function openStored(id: string, opened: boolean): Promise<boolean> {
     }
     return true
   }
-  if (typeof navigator === 'undefined' || !navigator.locks) {
-    const openedReadOnly = open(false)
-    useApp.setState({ saveStatus: 'error', saveError: 'Môi trường không hỗ trợ khóa ghi. Nội dung đang ở RAM và có thể Xuất.' })
-    reportError('Không thể ghi an toàn', 'Hãy dùng localhost/HTTPS và trình duyệt hỗ trợ Web Locks. Bạn vẫn có thể Xuất nội dung.')
+  if (registryUnavailable || typeof navigator === 'undefined' || !navigator.locks) {
+    const openedReadOnly = await open(false)
+    const message = registryUnavailable ? 'Danh sách dự án bị lỗi. Nội dung đã mở và vẫn có thể Xuất.'
+      : 'Hãy dùng localhost/HTTPS và trình duyệt hỗ trợ Web Locks. Bạn vẫn có thể Xuất nội dung.'
+    useApp.setState({ saveStatus: 'error', saveError: message })
+    reportError('Không thể ghi an toàn', message)
     return openedReadOnly
   }
   return withStorageWrite(() => open(true))
 }
-async function writeCandidate(key: string, doc: ProjectDocV3, makeActive: boolean, keep = false, expected: string | null = null, beforeSave?: () => void): Promise<boolean> {
+async function writeCandidate(key: string, doc: ProjectDocV3, makeActive: boolean, keep = false, expected: string | null = null, hooks?: Pick<NonNullable<Parameters<typeof persistProject>[2]>,
+    'beforeSave' | 'beforeLockedSave' | 'afterSave'>): Promise<boolean> {
   assertUniqueTopicIds(doc.topics)
   let candidate = pendingCandidates.get(key)
   if (!candidate) {
@@ -1319,15 +1573,17 @@ async function writeCandidate(key: string, doc: ProjectDocV3, makeActive: boolea
     pendingCandidates.set(key, candidate)
   }
   candidate.doc = { ...structuredClone(doc), project_id: candidate.doc.project_id, name: candidate.doc.name }
-  const r = await persistProject(candidate.doc, candidate.raw, { activate: makeActive, beforeSave })
+  const r = await persistProject(candidate.doc, candidate.raw, { activate: makeActive, ...hooks })
   if (r.kind === 'error' && r.writtenRaw !== undefined) {
     candidate.raw = r.writtenRaw
     if (useApp.getState().doc?.project_id === candidate.doc.project_id) useApp.setState({ persistedRaw: r.writtenRaw, saveStatus: 'error', saveError: r.message })
   }
   if (r.kind !== 'saved') { reportError('Lưu dự án thất bại', r.message); return false }
   candidate.raw = r.raw
-  if (makeActive) activate(candidate.doc, r.raw)
-  else useApp.setState({ registry: loadRegistry() })
+  if (makeActive) {
+    const protection = hasNativeTransferBridge() ? await readTransferRecoveryProtection() : undefined
+    activate(candidate.doc, r.raw, false, protection)
+  } else useApp.setState({ registry: loadRegistry(undefined, true) })
   if (!keep) pendingCandidates.delete(key)
   return true
 }
@@ -1350,22 +1606,28 @@ async function executeTransition(run: () => Promise<boolean>, save: boolean): Pr
   try {
     const pendingDraft = source.doc ? draftWrites.get(source.doc.project_id) : undefined
     if (save) {
-      if (!source.commitEdit()) return false
+      if (source.crosslinkEditor?.composing) {
+        source.toast('warn', finishCompositionMessage)
+        return false
+      }
+      if (!source.commitEdit() || !source.commitCrosslinkEdit()) return false
     }
     useApp.setState({ transitionBusy: true })
     if (!save && source.doc) {
       if (pendingDraft) await pendingDraft
-      journal = localStorage.getItem(STORAGE_KEYS.journal(source.doc.project_id))
+      const raw = readProjectJournalRaw(source, source.doc.project_id)
+      if (raw && closeOwnsDraft(source, raw)) journal = raw
     }
     if (save) {
-      const result = await useApp.getState().saveNow()
+      const result = await useApp.getState().saveNow(true)
       if (result.kind !== 'saved' || result.stillDirty) return false
     } else if (activeSave?.generation === source.generation) await activeSave.promise
     const ok = await run()
     if (ok && source.doc && useApp.getState().generation !== source.generation && journal) {
       const { project_id: id } = source.doc
-      await writeProjectAuxiliary(source, () => {
-        if (localStorage.getItem(STORAGE_KEYS.journal(id)) === journal) clearDraftJournal(id)
+      await writeProjectAuxiliary(source, protection => {
+        const key = projectJournalKey(source, id)
+        if (key !== null && localStorage.getItem(key) === journal && !isAuxiliaryProtected('journal', key, journal, protection)) clearDraftJournal(id, key)
       })
     }
     return ok
@@ -1422,7 +1684,11 @@ export function inspectNativeCloseState(requestId: string): NativeCloseDecision 
   if (st.transitionBusy || st.leavePrompt) {
     return { decision: 'busy', message: 'Đang có thao tác lưu hoặc chuyển dự án khác.' }
   }
-  if (st.doc) {
+  const readOnly = isUntouchedRegistryReadOnly(st)
+  if (st.doc && !readOnly) {
+    if (isRegistryReadOnly(st) && st.saveStatus !== 'conflict' && projectRaw(st.doc.project_id) === st.persistedRaw) {
+      return { decision: 'conflict', message: 'Hãy Xuất nội dung đang làm trước khi đóng. Danh sách dự án hiện không thể ghi an toàn.' }
+    }
     const meta = loadRegistry().find(entry => entry.id === st.doc!.project_id)
     if (st.saveStatus === 'conflict' || projectRaw(st.doc.project_id) !== st.persistedRaw
       || !meta || meta.storageEpoch !== projectEpoch(st, st.doc.project_id)) {
@@ -1436,15 +1702,16 @@ export function inspectNativeCloseState(requestId: string): NativeCloseDecision 
   nativeCloseAttempt = {
     id: requestId,
     state: st,
+    readOnly,
     epoch: st.doc ? projectEpoch(st, st.doc.project_id) : undefined,
-    journalRaw: st.doc ? localStorage.getItem(STORAGE_KEYS.journal(st.doc.project_id)) : null,
+    journalRaw: st.doc ? readProjectJournalRaw(st, st.doc.project_id) : null,
     deadline: Infinity,
   }
   for (const entry of pendingDraftWrites) {
     if (closeMatchesDraft(nativeCloseAttempt, entry)) entry.preserveForeign = true
   }
   const hasInFlightSave = !!(activeSave && activeSave.generation === st.generation)
-  if (hasUnsaved(st) || hasInFlightSave) {
+  if (!readOnly && (hasUnsaved(st) || hasInFlightSave)) {
     if (st._autosaveTimer) {
       clearTimeout(st._autosaveTimer)
       useApp.setState({ _autosaveTimer: null })
@@ -1467,10 +1734,20 @@ type NativeCloseAttempt = {
   epoch?: string
   journalRaw: string | null
   deadline: number
+  readOnly: boolean
+  finishedComposition?: CrosslinkEditorState
   resumeDraftTimer?: true
 }
 let nativeCloseAttempt: NativeCloseAttempt | undefined
 const staleNativeClose = 'Dự án hoặc bản nháp đã thay đổi trong khi đóng. Hãy kiểm tra và thử lại.'
+const finishCompositionMessage = 'Hãy hoàn tất nội dung đang nhập rồi thử lại.'
+
+function settleNativeComposition(attempt: NativeCloseAttempt) {
+  const draft = useApp.getState().crosslinkEditor
+  if (attempt.finishedComposition && draft?.composing && draft === attempt.state.crosslinkEditor) {
+    useApp.setState({ crosslinkEditor: attempt.finishedComposition })
+  }
+}
 
 function closeMatchesDraft(attempt: NativeCloseAttempt, entry: Pick<PendingDraftWrite, 'id' | 'generation' | 'epoch'>) {
   return attempt.state.doc?.project_id === entry.id
@@ -1481,7 +1758,13 @@ function matchingCloseState(attempt: NativeCloseAttempt, expected: AppState) {
   const current = useApp.getState()
   if (nativeCloseAttempt !== attempt || performance.now() >= attempt.deadline || current.transitionBusy || current.leavePrompt
     || current.generation !== expected.generation || current.doc !== expected.doc || current.editor !== expected.editor
+    || current.crosslinkEditor !== expected.crosslinkEditor
     || current.persistedRaw !== expected.persistedRaw) throw new Error(staleNativeClose)
+  if (attempt.readOnly) {
+    if (!current.doc || !isUntouchedRegistryReadOnly(current)
+      || readProjectJournalRaw(current, current.doc.project_id) !== attempt.journalRaw) throw new Error(staleNativeClose)
+    return current
+  }
   if (current.doc) {
     const { project_id: id } = current.doc
     const meta = loadRegistry().find(entry => entry.id === id)
@@ -1522,19 +1805,22 @@ async function finishNativeClose(
   discard = false,
 ): Promise<NativeCloseResult> {
   await flushCameraSession()
-  return withStorageWrite(() => {
+  return withStorageWrite(async () => {
     const id = expected.doc?.project_id
-    const journalKey = id ? STORAGE_KEYS.journal(id) : null
+    const journalKey = id ? projectJournalKey(expected, id) : null
     function verify() {
       const current = matchingCloseState(attempt, expected)
+      if (id) assertProjectNotRestoring(id, protection)
       if (activeSave?.generation === current.generation || (!discard && hasUnsaved(current))
         || (!discard && journalKey && localStorage.getItem(journalKey) !== journalRaw)
         || (id && draftWrites.has(id))) throw new Error(staleNativeClose)
       return current
     }
+    const protection = id ? await currentAuxiliaryProtection() : undefined
+    const keepSession = id && protection ? isTransferSessionProtected(id, protection) : false
     const current = verify()
     let sessionWarning: string | undefined
-    if (id) {
+    if (id && !keepSession) {
       try { saveSession(id, { camera: current.camera, storageEpoch: attempt.epoch }) }
       catch { sessionWarning = 'Không lưu được vị trí canvas trước khi đóng.' }
     }
@@ -1544,17 +1830,18 @@ async function finishNativeClose(
       if (!diskDoc) throw new Error('Không đọc được bản lưu để bỏ thay đổi.')
       const currentDraft = localStorage.getItem(journalKey)
       const discardJournal = currentDraft !== null && closeOwnsDraft(expected, currentDraft)
+        && !isAuxiliaryProtected('journal', journalKey, currentDraft, protection)
       if (!discardJournal && currentDraft !== journalRaw) throw new Error(staleNativeClose)
       if (discardJournal) {
         if (localStorage.getItem(journalKey) !== currentDraft) throw new Error(staleNativeClose)
-        clearDraftJournal(id)
+        clearDraftJournal(id, journalKey)
         if (localStorage.getItem(journalKey) !== null) throw new Error('Không xác thực được việc dọn bản nháp.')
         ownedCommittedJournals.delete(id)
       }
       const state = matchingCloseState(attempt, expected)
       if (state._journalTimer) clearTimeout(state._journalTimer)
       if (state._autosaveTimer) clearTimeout(state._autosaveTimer)
-      useApp.setState({ doc: diskDoc, editor: null, saveStatus: 'clean', saveError: null, _autosaveTimer: null, _journalTimer: null })
+      useApp.setState({ doc: diskDoc, editor: null, crosslinkEditor: null, saveStatus: 'clean', saveError: null, _autosaveTimer: null, _journalTimer: null })
     }
     try { markCleanShutdown() } catch { /* recovery remains available */ }
     nativeCloseAttempt = undefined
@@ -1565,29 +1852,46 @@ async function finishNativeClose(
 export async function finalizeNativeCleanClose(requestId: string): Promise<NativeCloseResult> {
   try {
     const attempt = beginNativeClose(requestId)
+    if (attempt.readOnly) {
+      return await withStorageWrite(() => {
+        matchingCloseState(attempt, attempt.state)
+        nativeCloseAttempt = undefined
+        return { ok: true }
+      })
+    }
     if (hasUnsaved(attempt.state)) throw new Error(staleNativeClose)
-    return await finishNativeClose(attempt, attempt.state, attempt.journalRaw)
+    const id = attempt.state.doc?.project_id
+    const pending = id ? draftWrites.get(id) : undefined
+    if (pending) await pending
+    const journalRaw = id ? readProjectJournalRaw(attempt.state, id) : null
+    if (journalRaw !== attempt.journalRaw && (!pending || journalRaw !== null)) throw new Error(staleNativeClose)
+    return await finishNativeClose(attempt, attempt.state, journalRaw)
   } catch (error) { return nativeCloseFailure(requestId, error) }
 }
 
 export async function commitAndFlushNativeClose(requestId: string): Promise<NativeCloseResult> {
   try {
     const attempt = beginNativeClose(requestId)
+    settleNativeComposition(attempt)
     const st = attempt.state
+    if (useApp.getState().crosslinkEditor?.composing) throw new Error(finishCompositionMessage)
     const ownedDraft = attempt.journalRaw !== null && closeOwnsDraft(st, attempt.journalRaw)
     if (st.editor && !st.commitEdit()) throw new Error('Không thể áp dụng nội dung đang soạn trước khi lưu.')
+    if (!st.commitCrosslinkEdit(true)) throw new Error('Không thể áp dụng nhãn đang soạn trước khi lưu.')
     const expected = useApp.getState()
     if (hasUnsaved(expected) || activeSave?.generation === expected.generation) {
-      const result = await expected.saveNow()
+      const result = await expected.saveNow(true)
       if (result.kind !== 'saved' || result.stillDirty) {
         throw new Error(result.kind === 'error' || result.kind === 'conflict' ? result.message : 'Không thể lưu dự án an toàn.')
       }
     }
     const after = useApp.getState()
-    if (after.doc !== expected.doc || after.editor !== expected.editor || after.generation !== expected.generation) {
+    if (after.doc !== expected.doc || after.editor !== expected.editor || after.crosslinkEditor !== expected.crosslinkEditor || after.generation !== expected.generation) {
       throw new Error(staleNativeClose)
     }
-    const raw = after.doc ? localStorage.getItem(STORAGE_KEYS.journal(after.doc.project_id)) : null
+    if (after.doc) await draftWrites.get(after.doc.project_id)
+    matchingCloseState(attempt, after)
+    const raw = after.doc ? readProjectJournalRaw(after, after.doc.project_id) : null
     if (raw !== null && (raw !== attempt.journalRaw || ownedDraft)) {
       throw new Error('Chưa xác minh được việc lưu và dọn bản nháp.')
     }
@@ -1622,6 +1926,7 @@ export function cancelNativeClose(requestId: string): { ok: true } {
   const attempt = nativeCloseAttempt
   if (attempt?.id === requestId) {
     nativeCloseAttempt = undefined
+    settleNativeComposition(attempt)
     const st = useApp.getState()
     if (st.saveStatus === 'dirty' && !st.leavePrompt) st.scheduleAutosave()
     const id = st.doc?.project_id
@@ -1643,7 +1948,8 @@ export function cancelNativeClose(requestId: string): { ok: true } {
 export { getTopic }
 
 // Expose store on window for E2E verification & Native bridge testing.
-if (typeof window !== 'undefined' && (process.env.NODE_ENV !== 'production' || (window as unknown as { __OMM_NATIVE_MACOS__?: boolean }).__OMM_NATIVE_MACOS__)) {
+if (typeof window !== 'undefined' && (process.env.NODE_ENV !== 'production'
+  || (window as unknown as { __OMM_NATIVE_MACOS__?: { testHarness?: boolean } }).__OMM_NATIVE_MACOS__?.testHarness)) {
   ;(window as unknown as { __ommUseApp?: typeof useApp }).__ommUseApp = useApp
   ;(window as unknown as { __ommCmdBuilders?: typeof cmdBuilders }).__ommCmdBuilders = cmdBuilders
   // Cầu nối IO (dev-only) phục vụ kiểm chứng import/export E2E — không ảnh hưởng bản production.

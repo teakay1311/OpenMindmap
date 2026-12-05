@@ -5,6 +5,16 @@ struct TransferRollback: Codable {
     let keys: [String]
     let removeCleanShutdown: Bool
     let reason: String
+    var removals: [String: RollbackRemoval]? = nil
+    var protectionRaw: String? = nil
+
+    var scope: [String] { removeCleanShutdown ? keys + ["omm.cleanShutdown"] : keys }
+}
+
+enum RollbackRemoval: String, Codable {
+    case intent
+    case retained
+    case absent
 }
 
 struct TransferKeyIntent: Codable, Equatable {
@@ -33,6 +43,7 @@ struct TransferJournal: Codable {
 final class WorkspaceTransferStore {
     let stateDirectory: URL
     private let fm = FileManager.default
+    private let protectionKey = "omm.purge-retained.v1"
 
     init(customDirectory: URL? = nil) {
         if let customDirectory {
@@ -42,7 +53,6 @@ final class WorkspaceTransferStore {
                 ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
             stateDirectory = appSupport.appendingPathComponent("OpenMindmap/transfer", isDirectory: true)
         }
-        ensureSecureDirectory()
     }
 
     var journalURL: URL {
@@ -62,7 +72,7 @@ final class WorkspaceTransferStore {
             return nil
         }
         let journal = try JSONDecoder().decode(TransferJournal.self, from: data)
-        guard [1, 2].contains(journal.version),
+        guard [1, 2, 3, 4].contains(journal.version),
               ["in_progress", "completed", "rolled_back"].contains(journal.status),
               !journal.transferId.isEmpty, isDigest(journal.packageSha256), journal.totalKeys >= 0,
               journal.completedKeys.count <= journal.totalKeys,
@@ -71,7 +81,38 @@ final class WorkspaceTransferStore {
               journal.keyDigests.allSatisfy({ isEntryKey($0.key) && isDigest($0.value) }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        if journal.version >= 3 && journal.status != "rolled_back" {
+            guard journal.status == "in_progress", let pending = journal.rollbackPending,
+                  let removals = pending.removals, Set(removals.keys).isSubset(of: Set(pending.scope)),
+                  verifyRollbackScope(pending, journal),
+                  verifyProtection(pending.protectionRaw, journal) else { throw CocoaError(.fileReadCorruptFile) }
+        }
         return journal
+    }
+
+    private func verifyRollbackScope(_ pending: TransferRollback, _ journal: TransferJournal) -> Bool {
+        let keys = journal.completedKeys + (journal.pendingKey.map { [$0.key] } ?? [])
+        return keys == pending.keys && Set(keys).count == keys.count && pending.removeCleanShutdown == (journal.finalFlagOwned == true)
+    }
+
+    private func verifyProtection(_ raw: String?, _ journal: TransferJournal) -> Bool {
+        let expected = journal.keyDigests[protectionKey]
+            ?? (journal.pendingKey?.key == protectionKey ? journal.pendingKey?.sha256 : nil)
+        return raw.map(Self.sha256Hex) == expected
+    }
+
+    func recoveryProtection() throws -> [String: Any] {
+        guard let journal = try loadJournal(), journal.status == "in_progress", let pending = journal.rollbackPending,
+              pending.keys.contains(protectionKey) else { return [:] }
+        guard verifyRollbackScope(pending, journal) else { throw CocoaError(.fileReadCorruptFile) }
+        if let raw = pending.protectionRaw {
+            guard verifyProtection(raw, journal) else { throw CocoaError(.fileReadCorruptFile) }
+            return ["protectionRaw": raw]
+        }
+        let auxiliary = pending.keys.filter { key in
+            ["omm.backup.", "omm.journal.", "omm.session.", "omm.aux.backup.", "omm.aux.journal."].contains(where: { key.hasPrefix($0) })
+        }
+        return ["legacyKeys": auxiliary]
     }
 
     private func isDigest(_ string: String) -> Bool {
@@ -79,8 +120,15 @@ final class WorkspaceTransferStore {
     }
 
     private func isEntryKey(_ key: String) -> Bool {
-        ["omm.registry.v3", "omm.settings.v3", "omm.trash.v3"].contains(key)
-            || ["omm.project.", "omm.backup.", "omm.journal.", "omm.session."].contains { key.hasPrefix($0) && key.count > $0.count }
+        ["omm.registry.v3", "omm.settings.v3", "omm.trash.v3", protectionKey].contains(key)
+            || (key.unicodeScalars.allSatisfy { scalar in
+                switch scalar.properties.generalCategory {
+                case .control, .format, .lineSeparator, .paragraphSeparator: return false
+                default: return true
+                }
+            } && ["omm.project.", "omm.backup.", "omm.journal.", "omm.session.", "omm.aux.backup.", "omm.aux.journal."].contains { prefix in
+                key.hasPrefix(prefix) && !key.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            })
     }
 
     func saveJournal(_ journal: TransferJournal) throws {
@@ -138,7 +186,7 @@ final class WorkspaceTransferStore {
                     guard existing.packageSha256 == digest, existing.totalKeys == totalKeys else {
                         return ["ok": false, "code": "mismatch_in_progress", "error": "Đang có tiến trình chuyển dữ liệu khác chưa hoàn tất."]
                     }
-                    if existing.version == 2 {
+                    if existing.version >= 2 {
                         return ["ok": true, "journal": encodeObj(existing)]
                     }
                     guard existing.transferId == payload["replaceLegacyId"] as? String,
@@ -154,7 +202,7 @@ final class WorkspaceTransferStore {
             ))
         }
 
-        guard var journal = existing, journal.version == 2, journal.status == "in_progress", journal.blockedKey == nil,
+        guard var journal = existing, journal.version >= 2, journal.status == "in_progress", journal.blockedKey == nil,
               journal.transferId == payload["transferId"] as? String,
               journal.packageSha256 == payload["packageSha256"] as? String else {
             return ["ok": false, "error": "Journal không khớp với phiên chuyển đang hoạt động."]
@@ -194,18 +242,45 @@ final class WorkspaceTransferStore {
             }
 
         case "prepareRollback":
-            var ownedKeys = journal.completedKeys
-            if let pending = journal.pendingKey { ownedKeys.append(pending.key) }
-            guard let keys = payload["keys"] as? [String], keys == ownedKeys,
-                  let removeFlag = payload["removeCleanShutdown"] as? Bool, removeFlag == (journal.finalFlagOwned == true),
+            guard let keys = payload["keys"] as? [String], let removeFlag = payload["removeCleanShutdown"] as? Bool,
                   let reason = payload["reason"] as? String else {
-                return ["ok": false, "error": "Không xác thực được phạm vi hoàn tác."]
+                return ["ok": false, "error": "Thiếu phạm vi hoàn tác."]
             }
-            if let pending = journal.rollbackPending,
-               pending.keys != keys || pending.removeCleanShutdown != removeFlag || pending.reason != reason {
-                return ["ok": false, "error": "Đã có yêu cầu hoàn tác khác chờ xử lý."]
+            let protection = payload["protectionRaw"] as? String
+            var next = TransferRollback(keys: keys, removeCleanShutdown: removeFlag, reason: reason, protectionRaw: protection)
+            guard verifyRollbackScope(next, journal), verifyProtection(protection, journal) else {
+                return ["ok": false, "error": "Không xác thực được phạm vi hoàn tác hoặc dấu bảo vệ."]
             }
-            journal.rollbackPending = TransferRollback(keys: keys, removeCleanShutdown: removeFlag, reason: reason)
+            if let pending = journal.rollbackPending {
+                guard pending.keys == keys, pending.removeCleanShutdown == removeFlag, pending.reason == reason else {
+                    return ["ok": false, "error": "Đã có yêu cầu hoàn tác khác chờ xử lý."]
+                }
+                if journal.version == 4 {
+                    guard pending.protectionRaw == protection else {
+                        return ["ok": false, "error": "Dấu bảo vệ không khớp journal."]
+                    }
+                    return ["ok": true, "journal": encodeObj(journal)]
+                }
+                // Older rollbacks did not record every ownership observation.
+                next.removals = Dictionary(uniqueKeysWithValues: next.scope.map { ($0, pending.removals?[$0] ?? .intent) })
+            } else {
+                next.removals = [:]
+            }
+            journal.version = 4
+            journal.rollbackPending = next
+
+        case "recordRollbackKey":
+            guard journal.version == 4, var pending = journal.rollbackPending,
+                  let key = payload["key"] as? String, pending.scope.contains(key),
+                  let raw = payload["phase"] as? String, let phase = RollbackRemoval(rawValue: raw),
+                  (pending.removals?[key] == phase
+                    || phase == .intent && pending.removals?[key] == nil
+                    || phase == .retained && pending.removals?[key] == .intent
+                    || phase == .absent && pending.removals?[key] != nil) else {
+                return ["ok": false, "error": "Bước hoàn tác không khớp journal."]
+            }
+            pending.removals?[key] = phase
+            journal.rollbackPending = pending
 
         case "prepareFinalFlag", "complete":
             guard journal.rollbackPending == nil, journal.pendingKey == nil,
@@ -220,9 +295,11 @@ final class WorkspaceTransferStore {
             }
 
         case "rollback":
-            guard let pending = journal.rollbackPending, pending.reason == payload["reason"] as? String else {
+            guard journal.version == 4, let pending = journal.rollbackPending, pending.reason == payload["reason"] as? String,
+                  pending.scope.allSatisfy({ pending.removals?[$0] == .absent }) else {
                 return ["ok": false, "error": "Journal không có yêu cầu hoàn tác tương ứng."]
             }
+            journal.version = 2
             journal.status = "rolled_back"
             journal.rollbackPending = nil
             journal.finalFlagOwned = nil
@@ -239,8 +316,16 @@ final class WorkspaceTransferStore {
         guard let data = jsonString.data(using: .utf8) else {
             throw NSError(domain: "OpenMindmapTransfer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Dữ liệu UTF-8 không hợp lệ."])
         }
-        try data.write(to: url, options: [.atomic])
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let temp = url.deletingLastPathComponent().appendingPathComponent(".openmindmap-transfer-\(UUID().uuidString)")
+        guard fm.createFile(atPath: temp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        defer { try? fm.removeItem(at: temp) }
+        try data.write(to: temp)
+        // Replace in the same directory so the private file is published atomically.
+        if rename(temp.path, url.path) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
     static func sha256Hex(_ string: String) -> String {

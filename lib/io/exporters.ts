@@ -6,7 +6,7 @@
  * Không dùng screenshot viewport (LOCK-08/14.7).
  * ============================================================ */
 import jsPDF from 'jspdf'
-import { ProjectDocV3, Topic, DrawingObject, LIMITS } from '../core/types'
+import { ProjectDocV3, Topic, DrawingObject, LIMITS, validTopicUrl } from '../core/types'
 import { childrenOf, getTopic, rootsOf, descendantsOf } from '../core/tree'
 import { buildScene, sceneToSVG, SceneOpts, Scene, CROSSLINK_LABEL_FONT } from '../scene/scene'
 
@@ -56,6 +56,7 @@ export function exportScopeRoot(doc: ProjectDocV3, opts: Pick<ExportOptions, 'sc
 export function analyzeExport(doc: ProjectDocV3, opts: ExportOptions): { scene: Scene; outliers: OutlierInfo[]; padding: number } {
   const scopeRoot = exportScopeRoot(doc, opts)
   const sceneOpts: SceneOpts = {
+    cacheForExport: true,
     includeCollapsed: opts.visibility === 'includeCollapsed',
     includeDrawings: opts.includeDrawings && opts.excludedDrawingIds.length < (doc.drawings.length || 1) ? true : opts.includeDrawings,
     scopeRoot: scopeRoot?.id ?? null,
@@ -117,8 +118,8 @@ export function exportJSON(doc: ProjectDocV3, opts: ExportOptions): string {
         role: t.id === root.id ? ('central' as const) : ('normal' as const),
         parent_id: t.id === root.id ? null : t.parent_id,
       }))
-      const drawingIds = new Set(opts.includeDrawings && doc.drawings.length
-        ? analyzeExport(doc, { ...opts, visibility: 'includeCollapsed' }).scene.drawings.map(({ obj }) => obj.id)
+      const drawingIds = new Set(doc.drawings.length
+        ? analyzeExport(doc, { ...opts, visibility: 'includeCollapsed', includeDrawings: true }).scene.drawings.map(({ obj }) => obj.id)
         : [])
       const out: ProjectDocV3 = {
         ...structuredClone(doc),
@@ -134,7 +135,7 @@ export function exportJSON(doc: ProjectDocV3, opts: ExportOptions): string {
       return JSON.stringify(out, null, 2)
     }
   }
-  return JSON.stringify(doc, null, 2)
+  return JSON.stringify({ ...doc, document_revision: Math.max(1, doc.document_revision) }, null, 2)
 }
 
 /* ---------------- Markdown — MindMap-MD-1 ---------------- */
@@ -142,6 +143,13 @@ export function exportMarkdown(doc: ProjectDocV3, opts: ExportOptions): string {
   const visibleOnly = opts.visibility === 'visibleOnly'
   const esc = (s: string) => s.replace(/\n/g, ' ')
   const lines2: string[] = []
+  const emitNote = (note: string, path: string, indent: string) => {
+    const encoded = /<!--\s*mindmap-note:(?:start|end)\b/.test(note)
+    lines2.push(`${indent}<!-- mindmap-note:start topic-path="${path}"${encoded ? ' encoding="json"' : ''} -->`)
+    if (encoded) lines2.push(indent + JSON.stringify(note).replace(/</g, '\\u003c'))
+    else note.split('\n').forEach(line => lines2.push(indent + line))
+    lines2.push(`${indent}<!-- mindmap-note:end -->`)
+  }
   const roots = rootsOf(doc)
   const scopeRoot = exportScopeRoot(doc, opts)
   const scopeRoots = scopeRoot ? [scopeRoot] : roots
@@ -151,24 +159,19 @@ export function exportMarkdown(doc: ProjectDocV3, opts: ExportOptions): string {
     // OPML giữ được và importer đã hỗ trợ path root ("0", "1", ...) => mất dữ liệu
     // ngầm. Phát marker cùng cú pháp với note node con, topic-path theo chỉ số root.
     if (root.notes) {
-      lines2.push(`<!-- mindmap-note:start topic-path="${ri}" -->`)
-      root.notes.split('\n').forEach((nl) => lines2.push(nl))
-      lines2.push('<!-- mindmap-note:end -->', '')
+      emitNote(root.notes, String(ri), '')
+      lines2.push('')
     }
     const emit = (pid: string, depth: number, path: string) => {
       childrenOf(doc, pid).forEach((k, i) => {
         const ind = '  '.repeat(depth)
         const cb = k.checkbox === true ? '[x] ' : k.checkbox === false ? '[ ] ' : ''
         lines2.push(`${ind}- ${cb}${esc(k.text)}`)
-        if (k.notes) {
-          lines2.push(`${ind}  <!-- mindmap-note:start topic-path="${path}.${i}" -->`)
-          k.notes.split('\n').forEach((nl) => lines2.push(`${ind}  ${nl}`))
-          lines2.push(`${ind}  <!-- mindmap-note:end -->`)
-        }
+        if (k.notes) emitNote(k.notes, `${path}.${i}`, ind + '  ')
         if (!(visibleOnly && k.collapsed)) emit(k.id, depth + 1, `${path}.${i}`)
       })
     }
-    emit(root.id, 0, String(ri))
+    if (!(visibleOnly && root.collapsed)) emit(root.id, 0, String(ri))
   })
   return lines2.join('\n') + '\n'
 }
@@ -176,6 +179,7 @@ export function exportMarkdown(doc: ProjectDocV3, opts: ExportOptions): string {
 /* ---------------- OPML — MindMap-OPML-1 ---------------- */
 export function exportOPML(doc: ProjectDocV3, opts: ExportOptions): string {
   const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+    .replace(/\r/g, '&#13;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;')
   const visibleOnly = opts.visibility === 'visibleOnly'
   const scopeRoot = exportScopeRoot(doc, opts)
   const roots = scopeRoot ? [scopeRoot] : rootsOf(doc)
@@ -183,7 +187,8 @@ export function exportOPML(doc: ProjectDocV3, opts: ExportOptions): string {
     const attrs = [`text="${escXml(node.text)}"`]
     if (node.notes) attrs.push(`_note="${escXml(node.notes)}"`)
     if (node.checkbox !== null && node.checkbox !== undefined) attrs.push(`isChecked="${node.checkbox}"`)
-    if (node.url) attrs.push(`url="${escXml(node.url)}"`)
+    const url = validTopicUrl(node.url)
+    if (url) attrs.push(`url="${escXml(url)}"`)
     return attrs
   }
   const emit = (t: ProjectDocV3, pid: string, depth: number): string[] => {
@@ -267,12 +272,12 @@ export function pngDimensionsFromWorld(worldW: number, worldH: number, scale: nu
   }
 }
 
-export async function rasterizeSVG(svg: string, scale: number, background: boolean | string): Promise<HTMLCanvasElement> {
+export async function rasterizeSVG(svg: string, scale: number, background: boolean | string, size?: { w: number; h: number }): Promise<HTMLCanvasElement> {
   const vbMatch = svg.match(/viewBox="([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+)"/)
   if (!vbMatch) throw new Error('SVG không hợp lệ')
   const vbW = Number(vbMatch[3]), vbH = Number(vbMatch[4])
   if (!Number.isFinite(vbW) || !Number.isFinite(vbH) || vbW <= 0 || vbH <= 0) throw new Error('SVG viewBox không hợp lệ')
-  const { w, h } = pngDimensionsFromWorld(vbW, vbH, scale)
+  const { w, h } = size ?? pngDimensionsFromWorld(vbW, vbH, scale)
   if (!Number.isSafeInteger(w) || !Number.isSafeInteger(h) || w > LIMITS.pngMaxEdge || h > LIMITS.pngMaxEdge || w * h > LIMITS.pngMaxPixels) {
     throw new Error(`Kích thước PNG (${w}×${h}px) vượt giới hạn ${LIMITS.pngMaxEdge}px / 64 MiPx. Hãy giảm scale.`)
   }
@@ -417,7 +422,6 @@ export async function exportPDF(scene: Scene, opts: ExportOptions, padding: numb
     h: scene.bounds.h + padding * 2,
   }
   const effectiveBg = opts.background === 'transparent' ? 'white' : opts.background
-  const svg = sceneToSVG(scene, { background: effectiveBg, padding })
   const bgColor = effectiveBg === 'canvas' ? scene.canvasBg : '#FFFFFF'
   const worldToPt = 72 / 96 // 0.75
   const contentWpt = vb.w * worldToPt
@@ -444,7 +448,8 @@ export async function exportPDF(scene: Scene, opts: ExportOptions, padding: numb
   }
   if (opts.pdfPaper === 'content' || opts.pdfMode === 'onepage') {
     const areaScale = Math.sqrt((16 * 1024 * 1024) / (vb.w * vb.h)) * 1.2 || scale
-    const edgeScale = opts.pdfPaper === 'content' ? (LIMITS.pngMaxEdge - 1) / Math.max(vb.w, vb.h) : scale
+    const edgeScale = (LIMITS.pngMaxEdge - 1) / Math.max(vb.w, vb.h)
+    const svg = sceneToSVG(scene, { background: effectiveBg, padding })
     const raster = await rasterizeSVG(svg, Math.min(scale, areaScale, edgeScale), bgColor)
     const dataUrl = raster.toDataURL('image/jpeg', 0.92)
     const fit = Math.min(pageW / contentWpt, pageH / contentHpt)
@@ -456,15 +461,17 @@ export async function exportPDF(scene: Scene, opts: ExportOptions, padding: numb
   }
   const plan = planPdfMultipage(scene, opts, padding)
   if (!plan.ok) throw new Error(plan.error)
-  const raster = await rasterizeSVG(svg, plan.scale, bgColor)
+  const svg = sceneToSVG(scene, { background: effectiveBg, padding })
   let first = true
   for (const ys of plan.ySlices) {
     for (const xs of plan.xSlices) {
       const tw = xs.to - xs.from, th = ys.to - ys.from
-      const tile = document.createElement('canvas')
-      tile.width = tw
-      tile.height = th
-      tile.getContext('2d')!.drawImage(raster, xs.from, ys.from, tw, th, 0, 0, tw, th)
+      const viewport = [plan.vb.x + xs.from / plan.scale, plan.vb.y + ys.from / plan.scale, tw / plan.scale, th / plan.scale]
+      const tileSvg = svg.replace(/^<svg[^>]*>/, root => root
+        .replace(/viewBox="[^"]+"/, `viewBox="${viewport.map(v => v.toFixed(8)).join(' ')}"`)
+        .replace(/width="[^"]+"/, `width="${tw}"`)
+        .replace(/height="[^"]+"/, `height="${th}"`))
+      const tile = await rasterizeSVG(tileSvg, plan.scale, bgColor, { w: tw, h: th })
       if (!first) pdf.addPage()
       first = false
       paintPage()
@@ -486,7 +493,8 @@ export function estimatePNG(scene: Scene, padding: number, scale: number): {
 }
 
 export function sanitizeFileName(name: string): string {
-  return (name || 'du-an').replace(/[\\/:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 120)
+  const safe = name.replace(/\p{Cc}/gu, '').replace(/[\\/:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 120).replace(/[. ]+$/, '')
+  return safe || 'du-an'
 }
 
 function uint8ToBase64(bytes: Uint8Array): string {

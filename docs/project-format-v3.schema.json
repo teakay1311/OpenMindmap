@@ -18,6 +18,9 @@
     "topics": {
       "type": "array",
       "items": { "$ref": "#/$defs/topic" },
+      "contains": { "properties": { "role": { "const": "central" } }, "required": ["role"] },
+      "minContains": 1,
+      "maxContains": 1,
       "description": "Đúng MỘT topic có role=central (LOCK-01); hierarchy acyclic; parent_id phải trỏ tới topic tồn tại."
     },
     "crosslinks": { "type": "array", "items": { "$ref": "#/$defs/crosslink" } },
@@ -47,7 +50,7 @@
     "uuid": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
     "isoDateTime": { "type": "string", "format": "date-time" },
     "isoDate": { "type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
-    "hexColor": { "type": ["string", "null"], "pattern": "^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$" },
+    "hexColor": { "type": ["string", "null"], "pattern": "^(?:#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|transparent)$" },
     "roleDefault": {
       "type": "object",
       "additionalProperties": false,
@@ -57,6 +60,9 @@
       "type": "object",
       "required": ["id", "role", "parent_id", "order", "text", "collapsed", "branch_side", "style"],
       "additionalProperties": false,
+      "if": { "properties": { "role": { "enum": ["central", "floating"] } } },
+      "then": { "properties": { "parent_id": { "type": "null" } } },
+      "else": { "properties": { "parent_id": { "type": "string" } } },
       "properties": {
         "id": { "$ref": "#/$defs/uuid" },
         "role": { "enum": ["central", "normal", "floating"] },
@@ -183,7 +189,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "shape": { "type": ["string", "null"], "enum": ["rect", "rounded", "pill", null] },
+        "shape": { "type": ["string", "null"], "enum": ["rect", "rounded", "pill", "diamond", null] },
         "size_mode": { "type": ["string", "null"], "enum": ["auto", "fixed", null] },
         "width_world": { "type": ["number", "null"], "minimum": 32, "maximum": 1200 },
         "height_world": { "type": ["number", "null"], "minimum": 24, "maximum": 800 },
@@ -212,10 +218,10 @@
       "required": ["kind", "direction", "node_gap", "branch_gap", "level_gap", "root_island_gap", "routing", "sort_policy", "chronological", "start_angle_deg", "snap_to_grid"],
       "additionalProperties": false,
       "properties": {
-        "kind": { "enum": ["balanced", "logic", "tree", "organization", "radial", "fishbone", "timeline", "freeform"] },
+        "kind": { "enum": ["balanced", "logic", "tree", "organization", "radial", "fishbone", "timeline", "freeform", "flowchart", "brace", "concept", "matrix"] },
         "direction": { "enum": ["both", "left", "right", "top", "bottom", "cw", "ccw"] },
         "node_gap": { "type": "number", "minimum": 4 },
-        "branch_gap": { "type": "number", "minimum": 8 },
+        "branch_gap": { "type": "number", "minimum": 0 },
         "level_gap": { "type": "number", "minimum": 30 },
         "root_island_gap": { "type": "number", "minimum": 40 },
         "routing": { "enum": ["curved", "straight", "elbow"] },
@@ -247,12 +253,14 @@
       "type": "object",
       "required": ["id", "kind", "points", "color", "width_world", "opacity", "layer_order"],
       "additionalProperties": false,
+      "if": { "properties": { "kind": { "enum": ["line", "rect", "ellipse"] } } },
+      "then": { "properties": { "points": { "minItems": 2, "maxItems": 2 } } },
       "properties": {
         "id": { "type": "string" },
         "kind": { "enum": ["pen", "highlighter", "line", "rect", "ellipse"] },
         "points": {
           "type": "array",
-          "minItems": 2,
+          "minItems": 1,
           "items": { "type": "object", "additionalProperties": false, "required": ["x", "y"], "properties": { "x": { "type": "number" }, "y": { "type": "number" } } },
           "description": "pen/highlighter: polyline; line: [p1,p2]; rect/ellipse: [corner1, corner2] — world-space độc lập layout (LOCK-07)"
         },
@@ -269,11 +277,11 @@
       "additionalProperties": false,
       "properties": {
         "id": { "type": "string" },
-        "mime": { "enum": ["image/png", "image/jpeg", "image/webp"] },
+        "mime": { "enum": ["image/png", "image/jpeg", "image/webp", "image/gif"] },
         "width": { "type": "integer", "minimum": 1 },
         "height": { "type": "integer", "minimum": 1 },
         "hash": { "type": "string", "description": "Fingerprint dedupe (size-dims)" },
-        "data_url": { "type": "string", "pattern": "^data:image/(png|jpeg|webp);base64,", "description": "Nhúng base64 — không path ngoài (14.6.5)" }
+        "data_url": { "type": "string", "pattern": "^data:image/(png|jpeg|webp|gif);base64,", "description": "Nhúng base64 — không path ngoài (14.6.5)" }
       }
     }
   }

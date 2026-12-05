@@ -67,22 +67,9 @@ export function isNativeMacOS(): boolean {
   return typeof window !== 'undefined' && window.__OMM_NATIVE_MACOS__?.platform === 'macos'
 }
 
-const processedRequestIds = new Set<string>()
-const requestIdOrder: string[] = []
-
-function recordRequestId(requestId: string): boolean {
-  if (processedRequestIds.has(requestId)) return false
-  processedRequestIds.add(requestId)
-  requestIdOrder.push(requestId)
-  if (requestIdOrder.length > 200) {
-    const oldest = requestIdOrder.shift()
-    if (oldest) processedRequestIds.delete(oldest)
-  }
-  return true
-}
-
 export function mountNativeBridge(): () => void {
   if (typeof window === 'undefined') return () => {}
+  const processedRequests = new Map<string, string>()
 
   const viewSession = `vs-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -105,12 +92,13 @@ export function mountNativeBridge(): () => void {
     }, 16)
   }
 
-  window.__ommResolveNativeDownload = (res) => {
+  const resolveDownload: NonNullable<Window['__ommResolveNativeDownload']> = res => {
     if (res && !res.ok && !res.cancelled && res.error) {
       useApp.getState().toast('error', 'Lưu tệp thất bại', res.error)
     }
   }
 
+  window.__ommResolveNativeDownload = resolveDownload
   window.__ommBridge = {
     viewSession,
     getState: () => buildMenuStateSnapshot(viewSession, useApp.getState()),
@@ -118,11 +106,15 @@ export function mountNativeBridge(): () => void {
       const st = useApp.getState()
       const currentSnap = buildMenuStateSnapshot(viewSession, st)
 
-      if (req.requestId && !recordRequestId(req.requestId)) {
-        return { ok: true, handled: false, deduplicated: true, reason: 'duplicate_request', generation: st.generation, state: currentSnap }
-      }
       if (req.viewSession && req.viewSession !== viewSession) {
         return { ok: false, handled: false, reason: 'stale_view_session', generation: st.generation, state: currentSnap }
+      }
+      const requestIdentity = JSON.stringify([req.commandId, req.targetId, req.expectedProjectGeneration])
+      if (req.requestId && processedRequests.has(req.requestId)) {
+        if (processedRequests.get(req.requestId) !== requestIdentity) {
+          return { ok: false, handled: false, reason: 'request_id_conflict', generation: st.generation, state: currentSnap }
+        }
+        return { ok: true, handled: false, deduplicated: true, reason: 'duplicate_request', generation: st.generation, state: currentSnap }
       }
       if (typeof req.expectedProjectGeneration === 'number' && req.expectedProjectGeneration !== st.generation) {
         return { ok: false, handled: false, reason: 'stale_generation', generation: st.generation, state: currentSnap }
@@ -140,6 +132,11 @@ export function mountNativeBridge(): () => void {
       }
 
       item.run(req.targetId)
+      if (req.requestId) {
+        processedRequests.set(req.requestId, requestIdentity)
+        const oldest = processedRequests.keys().next().value
+        if (processedRequests.size > 200 && oldest !== undefined) processedRequests.delete(oldest)
+      }
       const nextSnap = pushMenuState(true)
       return { ok: true, handled: true, generation: useApp.getState().generation, state: nextSnap }
     },
@@ -158,16 +155,30 @@ export function mountNativeBridge(): () => void {
     },
   }
 
-  const unsubStore = useApp.subscribe(() => {
-    schedulePush()
+  const unsubStore = useApp.subscribe((state, previous) => {
+    if (state.doc !== previous.doc || state.registry !== previous.registry || state.selection !== previous.selection
+      || state.generation !== previous.generation || state.saveStatus !== previous.saveStatus
+      || state.transitionBusy !== previous.transitionBusy || state.leavePrompt !== previous.leavePrompt
+      || !!state.editor !== !!previous.editor || (state.editor?.draft !== state.editor?.baseText) !== (previous.editor?.draft !== previous.editor?.baseText)
+      || (state.crosslinkEditor?.text !== state.crosslinkEditor?.base) !== (previous.crosslinkEditor?.text !== previous.crosslinkEditor?.base)
+      || state.crosslinkEditor?.composing !== previous.crosslinkEditor?.composing
+      || state.past !== previous.past || state.future !== previous.future || state.toasts !== previous.toasts
+      || state.sidebar !== previous.sidebar || state.inspectorOpen !== previous.inspectorOpen
+      || state.gridOn !== previous.gridOn || state.snapOn !== previous.snapOn || state.minimapOn !== previous.minimapOn
+      || state.drawMode !== previous.drawMode) schedulePush()
   })
 
   const onFocusOrModal = () => schedulePush()
   document.addEventListener('focusin', onFocusOrModal, true)
   document.addEventListener('focusout', onFocusOrModal, true)
 
-  const observer = new MutationObserver(() => schedulePush())
-  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['role', 'aria-modal'] })
+  const dialogSelector = '[role="dialog"][aria-modal="true"]'
+  const observer = new MutationObserver(records => {
+    if (records.some(record => record.type === 'attributes'
+      ? record.target instanceof Element && (record.target.matches(dialogSelector) || record.oldValue === 'dialog' || record.oldValue === 'true')
+      : [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)].some(node => node instanceof Element && (node.matches(dialogSelector) || node.querySelector(dialogSelector))))) schedulePush()
+  })
+  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeOldValue: true, attributeFilter: ['role', 'aria-modal'] })
 
   pushMenuState(true)
 
@@ -177,6 +188,7 @@ export function mountNativeBridge(): () => void {
     observer.disconnect()
     document.removeEventListener('focusin', onFocusOrModal, true)
     document.removeEventListener('focusout', onFocusOrModal, true)
+    if (window.__ommResolveNativeDownload === resolveDownload) delete window.__ommResolveNativeDownload
     delete window.__ommBridge
   }
 }

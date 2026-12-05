@@ -307,8 +307,7 @@ final class MenuController: NSObject, NSMenuItemValidation {
         guard let handler else { return false }
         if handler.isTransferOnlyMode {
             if let cmd = menuItem as? CommandMenuItem {
-                return ["A40", "A41", "A42", "A43", "EDIT_CUT", "A12", "EDIT_PASTE", "A14", "A10", "A11"].contains(cmd.commandId)
-                    && cmd.supportsTextResponder
+                return ["A40", "A41", "A42", "A43"].contains(cmd.commandId) || cmd.supportsTextResponder
             }
             if menuItem is RecentProjectMenuItem { return false }
             return true

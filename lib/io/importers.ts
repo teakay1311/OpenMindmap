@@ -4,7 +4,7 @@
  * OPML (MindMap-OPML-1), TXT (MindMap-TXT-1) — SRS 14.1/14.6
  * Preflight → Parse → ImportedOutline → Preview → Tạo Project
  * ============================================================ */
-import { ProjectDocV3, parseProjectJSON, uuid, newTopic, Topic, LIMITS } from '../core/types'
+import { ProjectDocV3, parseProjectJSON, uuid, newTopic, Topic, LIMITS, validTopicUrl } from '../core/types'
 import { descendantsOf } from '../core/tree'
 
 export type ImportFormat = 'json' | 'md' | 'opml' | 'txt'
@@ -12,6 +12,7 @@ export type ImportFormat = 'json' | 'md' | 'opml' | 'txt'
 export interface OutlineNode {
   text: string
   notes?: string | null
+  url?: string | null
   checked?: boolean | null
   children: OutlineNode[]
 }
@@ -29,6 +30,7 @@ export interface ImportPreview {
   lossReport: string[]
   nativeDoc?: ProjectDocV3 // JSON native: mở giữ ID hoặc nhập thành dự án mới
   synthesizedUpdatedAt?: boolean
+  normalizedV3RevisionZero?: true
   spaceWidth?: 2 | 4 | null // TXT dùng spaces
 }
 
@@ -48,14 +50,15 @@ export function detectFormat(fileName: string, content: string): ImportFormat | 
 
 function countOutline(roots: OutlineNode[]): { nodeCount: number; maxDepth: number; noteCount: number; checkboxCount: number } {
   let nodeCount = 0, maxDepth = 0, noteCount = 0, checkboxCount = 0
-  const walk = (n: OutlineNode, d: number) => {
-    nodeCount++
-    maxDepth = Math.max(maxDepth, d)
-    if (n.notes) noteCount++
-    if (n.checked !== null && n.checked !== undefined) checkboxCount++
-    n.children.forEach((c) => walk(c, d + 1))
+  const pending = roots.map(node => ({ node, depth: 0 }))
+  while (pending.length) {
+    const { node, depth } = pending.pop()!
+    if (++nodeCount > LIMITS.nodes || depth >= LIMITS.depth) throw new Error('Tệp vượt giới hạn số node hoặc độ sâu')
+    maxDepth = Math.max(maxDepth, depth)
+    if (node.notes) noteCount++
+    if (node.checked != null) checkboxCount++
+    for (const child of node.children) pending.push({ node: child, depth: depth + 1 })
   }
-  roots.forEach((r) => walk(r, 0))
   return { nodeCount, maxDepth, noteCount, checkboxCount }
 }
 
@@ -84,18 +87,21 @@ export function parseMarkdown(text: string): { roots: OutlineNode[]; warnings: s
   const roots: OutlineNode[] = []
   interface Frame { node: OutlineNode; indent: number; headingLevel: number }
   let stack: Frame[] = []
-  let noteCapture: { path: string; lines: string[] } | null = null
   const noteMap = new Map<string, string>()
 
   // Lượt 1: gom nội dung note marker
   const joined = lines.join('\n')
-  const noteRe = /<!--\s*mindmap-note:start\s+topic-path="([^"]*)"\s*-->\n?([\s\S]*?)<!--\s*mindmap-note:end\s*-->/g
+  const noteRe = /<!--\s*mindmap-note:start\s+topic-path="([^"]*)"(?:\s+(encoding="json"))?\s*-->\n?([\s\S]*?)<!--\s*mindmap-note:end\s*-->/g
   let m: RegExpExecArray | null
   while ((m = noteRe.exec(joined)) !== null) {
     // Dedent khối note: cắt min-indent của các dòng không rỗng (dấu cách;
     // dòng tab giữ nguyên). Trước đây giữ nguyên thụt lề => roundtrip xuất→nhập
     // cộng dồn khoảng trắng ("Note" => "  Note\n  "). Giữ thụt lề tương đối.
-    noteMap.set(m[1], dedentNote(m[2]))
+    if (m[2]) {
+      const note = JSON.parse(m[3].trim())
+      if (typeof note !== 'string') throw new Error('Ghi chú Markdown không hợp lệ')
+      noteMap.set(m[1], note)
+    } else noteMap.set(m[1], dedentNote(m[3]))
   }
   if (noteMap.size) warnings.push(`Đã nhận ${noteMap.size} ghi chú theo marker mindmap-note (MindMap-MD-1).`)
 
@@ -130,7 +136,7 @@ export function parseMarkdown(text: string): { roots: OutlineNode[]; warnings: s
         // heading cấp sâu hơn: về đúng mốc heading trước đó.
         // Pop cả bullet (headingLevel 0) lẫn heading cùng cấp/trên cấp — heading
         // sau một danh sách bullet phải quay về cha là heading cấp nhỏ hơn.
-        while (stack.length > 1 && (stack[stack.length - 1].headingLevel === 0 || stack[stack.length - 1].headingLevel >= level)) stack.pop()
+        while (stack.length && (stack[stack.length - 1].headingLevel === 0 || stack[stack.length - 1].headingLevel >= level)) stack.pop()
         if (!stack.length) { roots.push(node); stack = [{ node, indent: -1, headingLevel: level }] }
         else {
           const parent = stack[stack.length - 1].node
@@ -163,6 +169,7 @@ export function parseMarkdown(text: string): { roots: OutlineNode[]; warnings: s
     roots.push({ text: text.trim().slice(0, 200), notes: null, checked: null, children: [] })
     warnings.push('Không thấy heading/bullet — toàn bộ nội dung thành một node.')
   }
+  countOutline(roots)
   assignPaths()
   // gắn notes theo path
   const applyNotes = (n: OutlineNode) => {
@@ -216,16 +223,20 @@ export function parseOPML(text: string): { roots: OutlineNode[]; warnings: strin
   if (err) throw new Error(`XML không hợp lệ: ${err.textContent?.slice(0, 200)}`)
   const body = doc.querySelector('body')
   if (!body) throw new Error('OPML thiếu <body>.')
-  const walk = (el: Element): OutlineNode | null => {
+  let count = 0
+  const walk = (el: Element, depth: number): OutlineNode => {
+    if (++count > LIMITS.nodes || depth >= LIMITS.depth) throw new Error('Tệp vượt giới hạn số node hoặc độ sâu')
     const text = el.getAttribute('text') ?? el.getAttribute('title') ?? ''
     const notes = el.getAttribute('_note') ?? null
     const checkedRaw = el.getAttribute('isChecked')
     const checked = checkedRaw === null ? null : checkedRaw === 'true'
-    const node: OutlineNode = { text, notes, checked, children: [] }
+    const rawUrl = el.getAttribute('url')
+    const url = validTopicUrl(rawUrl)
+    if (rawUrl && !url) warnings.push('Đã bỏ URL không hợp lệ ở node "' + text + '".')
+    const node: OutlineNode = { text, notes, checked, url, children: [] }
     for (const child of Array.from(el.children)) {
       if (child.tagName.toLowerCase() === 'outline') {
-        const c = walk(child)
-        if (c) node.children.push(c)
+        node.children.push(walk(child, depth + 1))
       }
     }
     return node
@@ -233,8 +244,7 @@ export function parseOPML(text: string): { roots: OutlineNode[]; warnings: strin
   const roots: OutlineNode[] = []
   for (const child of Array.from(body.children)) {
     if (child.tagName.toLowerCase() === 'outline') {
-      const n = walk(child)
-      if (n) roots.push(n)
+      roots.push(walk(child, 0))
     }
   }
   if (!roots.length) warnings.push('OPML không có outline nào ở cấp ngoài cùng.')
@@ -308,9 +318,10 @@ export function buildImportPreview(fileName: string, content: string, spaceWidth
     spaceWidth: null,
   }
   if (format === 'json') {
-    const { doc, report, synthesizedUpdatedAt } = parseProjectJSON(content)
+    const { doc, report, synthesizedUpdatedAt, normalizedV3RevisionZero } = parseProjectJSON(content)
     preview.nativeDoc = doc
     preview.synthesizedUpdatedAt = synthesizedUpdatedAt
+    preview.normalizedV3RevisionZero = normalizedV3RevisionZero
     preview.roots = jsonToOutline(doc)
     preview.warnings = [...report.warnings]
     if (report.remapped.length) preview.warnings.push(`Migration: ${report.remapped.slice(0, 5).join('; ')}`)
@@ -351,6 +362,7 @@ export function outlineToTopics(roots: OutlineNode[]): { topics: Topic[]; centra
       id, role, parent_id: parentId, order,
       text: n.text || 'Chủ đề',
       notes: n.notes ?? null,
+      url: n.url ?? null,
       checkbox: n.checked === null || n.checked === undefined ? null : n.checked,
     })
     topics.push(t)

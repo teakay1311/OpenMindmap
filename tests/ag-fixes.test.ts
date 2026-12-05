@@ -1,10 +1,12 @@
 import { describe, test, expect, beforeEach } from 'bun:test'
+import { DOMParser as TestDOMParser } from '@xmldom/xmldom'
 import { useApp as app } from '../lib/store'
 import { newProjectDoc, newTopic, parseProjectJSON } from '../lib/core/types'
 import { defaultSettings, STORAGE_KEYS as K, simpleHash, pushTrash } from '../lib/storage/projects'
 import { buildImportPreview, parseOPML } from '../lib/io/importers'
 import { inspectNativeImportId } from '../lib/storage/persistence'
 import { cmdBuilders } from '../lib/core/commands'
+import { copyBranch, pasteBranch } from '../lib/core/clipboard'
 import { resolveStyle } from '../lib/core/style'
 import { sha256Hex } from '../lib/io/images'
 import { NODE_ICONS } from '../lib/scene/icons'
@@ -74,29 +76,8 @@ Object.assign(globalThis, {
   },
   DOMParser: class {
     parseFromString(xml: string) {
-      const strip = xml.replace(/<!--[\s\S]*?-->/g, '')
-      const stack: { children: any[] }[] = [{ children: [] }]
-      const tagRe = /<\/?outline\b([^>]*)>/gi
-      let m: RegExpExecArray | null
-      while ((m = tagRe.exec(strip)) !== null) {
-        const raw = m[0]
-        if (raw.startsWith('</')) {
-          if (stack.length > 1) stack.pop()
-          continue
-        }
-        const attrs = m[1]
-        const tm = attrs.match(/text="([^"]*)"/)
-        const node = {
-          tagName: 'outline',
-          getAttribute: (k: string) => (k === 'text' ? (tm ? tm[1] : null) : null),
-          children: [] as any[],
-        }
-        stack[stack.length - 1].children.push(node)
-        if (!attrs.trimEnd().endsWith('/')) stack.push(node)
-      }
-      return {
-        querySelector: (sel: string) => sel === 'parsererror' ? null : (sel === 'opml > body' || sel === 'body') ? { children: stack[0].children } : null,
-      }
+      const doc = new TestDOMParser().parseFromString(xml, 'text/xml')
+      return { querySelector: (selector: string) => doc.getElementsByTagName(selector).item(0) }
     }
   },
 })
@@ -478,4 +459,104 @@ describe('AG Batch C & D: layout, scene geometry & exports', () => {
     expect(wrap64.lines.map((l) => l.text).join('')).toContain('🧠')
     expect(wrap64.lines.map((l) => l.text).join('')).toContain('💡')
   })
+})
+
+test('H6 Markdown and OPML retain notes and respect root visibility', async () => {
+  const { exportMarkdown, exportOPML } = await import('../lib/io/exporters')
+  const { parseMarkdown, parseOPML, outlineToTopics } = await import('../lib/io/importers')
+  const doc = newProjectDoc('Dự án')
+  doc.topics[0].text = 'Gốc'
+  doc.topics[0].collapsed = true
+  doc.topics[0].notes = 'Dòng 1\n<!-- mindmap-note:end -->\nDòng 2'
+  doc.topics[0].url = 'https://example.com/t?a=1&b=2'
+  doc.topics.push(newTopic({ id: 'child-visible', text: 'Nhánh ẩn', parent_id: doc.central_topic_id }))
+  const options = { scope: 'entire', visibility: 'visibleOnly' } as Parameters<typeof exportMarkdown>[1]
+  const md = parseMarkdown(exportMarkdown(doc, options)).roots
+  expect(md[0].notes).toBe(doc.topics[0].notes)
+  expect(md[0].children).toHaveLength(0)
+  expect(parseMarkdown('## A\n## B').roots.map(t => t.text)).toEqual(['A', 'B'])
+  const opml = outlineToTopics(parseOPML(exportOPML(doc, options)).roots).topics
+  expect(opml[0].notes).toBe(doc.topics[0].notes)
+  expect(opml[0].url).toBe(doc.topics[0].url)
+  expect(opml).toHaveLength(1)
+})
+
+test('H15 import rejects invalid identity and excessive depth before preview', () => {
+  const doc = newProjectDoc('Test')
+  expect(() => parseProjectJSON(JSON.stringify({ ...doc, project_id: '' }))).toThrow(/ID dự án/)
+  doc.topics[0].branch_color_seed = -1
+  expect(() => parseProjectJSON(JSON.stringify(doc))).toThrow(/Màu nhánh/)
+  doc.topics[0].branch_color_seed = 256
+  expect(() => parseProjectJSON(JSON.stringify(doc))).toThrow(/Màu nhánh/)
+  doc.topics[0].branch_color_seed = null
+  expect(() => parseProjectJSON(JSON.stringify({ ...doc, layout: { ...doc.layout, direction: 'unknown' } }))).toThrow(/Hướng bố cục/)
+  const content = Array.from({ length: 310 }, (_, i) => '\t'.repeat(i) + 'Node ' + i).join('\n')
+  expect(() => buildImportPreview('deep.txt', content)).toThrow(/độ sâu/)
+})
+
+test('Pasting a Freeform branch remaps its endpoints and translates its bend with the branch', () => {
+  const doc = newProjectDoc('Clipboard')
+  doc.layout.kind = 'freeform'
+  doc.topics.push(newTopic({ id: 'branch', parent_id: doc.central_topic_id, manual_position: { x: 10, y: 20 } }))
+  doc.topics.push(newTopic({ id: 'leaf', parent_id: 'branch', manual_position: { x: 50, y: 60 } }))
+  doc.crosslinks.push({ id: 'bend', source: 'branch', target: 'leaf', waypoints: [{ x: 30, y: 40 }] })
+  const command = pasteBranch(doc, copyBranch(doc, 'branch')!, doc.central_topic_id, { x: 110, y: 220 })
+  if (command.type !== 'addSubtree') throw new Error('Expected a subtree paste')
+  const [branch, leaf] = command.topics
+  expect(branch.id).not.toBe('branch')
+  expect(leaf.parent_id).toBe(branch.id)
+  expect(leaf.manual_position).toEqual({ x: 150, y: 260 })
+  expect(command.crosslinks?.[0]).toMatchObject({ source: branch.id, target: leaf.id, waypoints: [{ x: 130, y: 240 }] })
+  expect(doc.crosslinks[0].waypoints).toEqual([{ x: 30, y: 40 }])
+})
+
+test('M2 and M9.4 use unique deletable IDs and validate the resulting parent graph', async () => {
+  const { applyCommand, deletionIds } = await import('../lib/core/commands')
+  const doc = newProjectDoc('Test')
+  const root = doc.central_topic_id
+  doc.topics.push(
+    newTopic({ id: 'a', text: 'A', parent_id: root, order: 0 }),
+    newTopic({ id: 'b', text: 'B', parent_id: root, order: 0 }),
+    newTopic({ id: 'leaf', text: 'C', parent_id: 'a' }),
+  )
+  expect([...deletionIds(doc, [root, 'a', 'leaf'])]).toEqual(['a', 'leaf'])
+  const before = JSON.stringify(doc)
+  expect(applyCommand(doc, { type: 'reparent', items: [
+    { id: 'a', oldParentId: root, oldOrder: 0, newParentId: 'b', newOrder: 0 },
+    { id: 'b', oldParentId: root, oldOrder: 0, newParentId: 'a', newOrder: 0 },
+  ] }).ok).toBe(false)
+  expect(JSON.stringify(doc)).toBe(before)
+  const reorder = cmdBuilders.reorderUpDown(doc, 'b', -1)!
+  expect(applyCommand(doc, reorder).ok).toBe(true)
+  expect(doc.topics.find(t => t.id === 'b')?.order).toBe(0)
+  expect(cmdBuilders.attachFloating(doc, root, 'a')).toBeNull()
+})
+
+test('R7 automatic layout paste retains points and remaps both internal endpoints', () => {
+  const doc = newProjectDoc('Clipboard')
+  doc.topics.push(newTopic({ id: 'branch', text: 'Branch', parent_id: doc.central_topic_id }))
+  doc.topics.push(newTopic({ id: 'leaf', text: 'Leaf', parent_id: 'branch' }))
+  doc.crosslinks.push({ id: 'bend', source: 'branch', target: 'leaf', waypoints: [{ x: 100, y: 120 }] })
+  const command = pasteBranch(doc, copyBranch(doc, 'branch')!, doc.central_topic_id)
+  if (command.type !== 'addSubtree') throw new Error('Expected a subtree paste')
+  expect(command.crosslinks?.[0]).toMatchObject({
+    source: command.topics[0].id, target: command.topics[1].id, waypoints: [{ x: 100, y: 120 }],
+  })
+  expect(command.crosslinks?.[0].waypoints).not.toBe(doc.crosslinks[0].waypoints)
+})
+
+test('R8 V3 schema and Project JSON both accept zero branch gap', async () => {
+  const { default: schema } = await import('../docs/project-format-v3.schema.json')
+  const { exportJSON } = await import('../lib/io/exporters')
+  const { defaultLayout } = await import('../lib/core/types')
+  expect(schema.$defs.layout.properties.branch_gap.minimum).toBe(0)
+  for (const kind of ['balanced', 'fishbone'] as const) {
+    const doc = newProjectDoc(kind)
+    doc.layout = defaultLayout(kind)
+    for (const gap of [0, 8, doc.layout.branch_gap]) {
+      doc.layout.branch_gap = gap
+      const raw = exportJSON(doc, { scope: 'entire' } as Parameters<typeof exportJSON>[1])
+      expect(parseProjectJSON(raw).doc.layout.branch_gap).toBe(gap)
+    }
+  }
 })

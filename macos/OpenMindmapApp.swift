@@ -299,13 +299,16 @@ final class OpenMindmapLauncher: NSObject,
         cfg.preferences.isElementFullscreenEnabled = true
 
         let ucc = WKUserContentController()
-        let meta: [String: Any] = [
+        var meta: [String: Any] = [
             "platform": "macos",
-            "appVersion": "0.2.2",
+            "appVersion": "0.2.3",
             "transferMode": transferActive,
             "transferRole": transferRole,
             "logPath": logger.fileURL.path,
         ]
+        #if ENABLE_MAC_TEST_HARNESS
+        meta["testHarness"] = testScriptPath != nil
+        #endif
         if let data = try? JSONSerialization.data(withJSONObject: meta),
            let json = String(data: data, encoding: .utf8) {
             let script = WKUserScript(
@@ -526,8 +529,9 @@ final class OpenMindmapLauncher: NSObject,
             guard let self else { return }
             self.closeCheckInFlight = false
             guard allow, let sender else { return }
-            self.logger.log("window.closed")
-            sender.orderOut(nil)
+            self.approvedWindowClose = true
+            sender.performClose(nil)
+            self.approvedWindowClose = false
         }
         return false
     }
@@ -828,6 +832,9 @@ final class OpenMindmapLauncher: NSObject,
     // MARK: - WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        let origin = message.frameInfo.securityOrigin
+        guard message.webView === webView, message.frameInfo.isMainFrame,
+              origin.protocol == "http", origin.host == localHost, origin.port == localPort else { return }
         switch message.name {
         case "ommMenuState":
             bridgeReady = true
@@ -849,7 +856,20 @@ final class OpenMindmapLauncher: NSObject,
             handleNativeDownloadMessage(message.body)
 
         case "ommTransfer":
-            handleTransferMessage(message.body)
+            let path = message.frameInfo.request.url?.path
+            if (!transferActive && path == "/" || transferActive && path == "/transfer"),
+               let payload = message.body as? [String: Any],
+                      payload["action"] as? String == "readRecoveryProtection", let reqId = payload["reqId"] as? String {
+                do {
+                    var result = try transferStore.recoveryProtection()
+                    result["ok"] = true
+                    replyTransfer(reqId: reqId, result: result)
+                } catch {
+                    replyTransfer(reqId: reqId, result: ["ok": false, "error": "Không đọc được bằng chứng bảo vệ Transfer."])
+                }
+            } else if transferActive && path == "/transfer" {
+                handleTransferMessage(message.body)
+            }
 
         case "ommLog":
             if let dict = message.body as? [String: Any],
@@ -942,7 +962,7 @@ final class OpenMindmapLauncher: NSObject,
 
         let action = dict["action"] as? String ?? ""
         if action == "exitTransferToApp" {
-            guard transferActive, let journal = try? transferStore.loadJournal(), journal.status == "completed",
+            guard transferActive, transferRole == "target", let journal = try? transferStore.loadJournal(), journal.status == "completed",
                   journal.transferId == dict["transferId"] as? String else {
                 replyTransfer(reqId: reqId, result: ["ok": false, "error": "Chưa xác nhận hoàn tất phiên chuyển dữ liệu."])
                 return
@@ -955,6 +975,10 @@ final class OpenMindmapLauncher: NSObject,
         }
 
         if action == "savePackageFile" {
+            guard transferRole == "source" else {
+                replyTransfer(reqId: reqId, result: ["ok": false, "error": "Chỉ lưu gói ở chế độ nguồn."])
+                return
+            }
             let fileName = (dict["fileName"] as? String) ?? "openmindmap-workspace-transfer.json"
             let jsonText = dict["json"] as? String ?? ""
             #if ENABLE_MAC_TEST_HARNESS
@@ -989,6 +1013,10 @@ final class OpenMindmapLauncher: NSObject,
             return
         }
 
+        guard transferRole == "target" else {
+            replyTransfer(reqId: reqId, result: ["ok": false, "error": "Journal chỉ khả dụng ở chế độ đích."])
+            return
+        }
         let res = transferStore.handleBridgeAction(dict)
         replyTransfer(reqId: reqId, result: res)
     }
@@ -1044,15 +1072,11 @@ final class OpenMindmapLauncher: NSObject,
             decisionHandler(.cancel)
             return
         }
-        let isAllowedExternalScheme = ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "")
-        let isLocalLoopback = url.scheme == "http" && url.host == localHost && (url.port ?? 80) == localPort
+        let isLocalLoopback = isLocalWebURL(url)
 
         if navigationAction.targetFrame == nil {
-            if isAllowedExternalScheme && !isLocalLoopback {
-                openExternalSafely(url)
-                logger.log("external.open", detail: url.scheme ?? "url")
-            }
-            decisionHandler(.cancel)
+            // The UI delegate owns the external open for an allowed popup.
+            decisionHandler(canOpenExternally(url) ? .allow : .cancel)
             return
         }
 
@@ -1061,7 +1085,7 @@ final class OpenMindmapLauncher: NSObject,
                 decisionHandler(.allow)
                 return
             }
-            if isAllowedExternalScheme && navigationAction.navigationType == .linkActivated {
+            if canOpenExternally(url) && navigationAction.navigationType == .linkActivated {
                 openExternalSafely(url)
                 logger.log("external.open", detail: url.scheme ?? "url")
             } else {
@@ -1135,9 +1159,9 @@ final class OpenMindmapLauncher: NSObject,
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if let url = navigationAction.request.url,
-           ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") {
-            NSWorkspace.shared.open(url)
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url,
+           canOpenExternally(url) {
+            openExternalSafely(url)
             logger.log("external.popup_open", detail: url.scheme ?? "url")
         }
         return nil
@@ -1205,6 +1229,14 @@ final class OpenMindmapLauncher: NSObject,
         } else {
             done(alert.runModal())
         }
+    }
+
+    private func isLocalWebURL(_ url: URL) -> Bool {
+        url.scheme?.lowercased() == "http" && url.host?.lowercased() == localHost && (url.port ?? 80) == localPort
+    }
+
+    private func canOpenExternally(_ url: URL) -> Bool {
+        ["http", "https", "mailto"].contains(url.scheme?.lowercased() ?? "") && !isLocalWebURL(url)
     }
 
     private func openExternalSafely(_ url: URL) {

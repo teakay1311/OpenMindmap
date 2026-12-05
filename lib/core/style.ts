@@ -85,7 +85,7 @@ function applyTextStyle(base: ResolvedTextStyle, o: Record<string, unknown> | un
 function applyBoxStyle(base: ResolvedBoxStyle, o: Record<string, unknown> | undefined) {
   if (!o) return
   const v = o as Record<string, unknown>
-  if (v.shape === 'rect' || v.shape === 'rounded' || v.shape === 'pill') base.shape = v.shape
+  if (v.shape === 'rect' || v.shape === 'rounded' || v.shape === 'pill' || v.shape === 'diamond') base.shape = v.shape
   if (v.size_mode === 'auto' || v.size_mode === 'fixed') base.sizeMode = v.size_mode
   if (typeof v.width_world === 'number') base.width = clamp(v.width_world, 32, 1200)
   if (typeof v.height_world === 'number') base.height = clamp(v.height_world, 24, 800)
@@ -178,7 +178,9 @@ function resolveStyleInner(doc: ProjectDocV3, topic: Topic, idx?: TreeIndex): Re
     dash: 'solid',
     shadow: 'none',
   }
-  const accent0 = isCentral ? theme.centralFill : level1 ? branchAccentFor(doc, theme.id, topic.id, idx) : null
+  const anc = idx ? idxAncestors(idx, topic.id) : ancestorsOf(doc, topic.id)
+  const branch = level1 ? topic : anc.find(a => a.parent_id === doc.central_topic_id)
+  const accent0 = isCentral ? theme.centralFill : branch ? branchAccentFor(doc, theme.id, branch.id, idx) : null
   const accent = { value: accent0 as string | null }
   const edge: ResolvedEdgeStyle = {
     routing: doc.layout.routing,
@@ -196,21 +198,21 @@ function resolveStyleInner(doc: ProjectDocV3, topic: Topic, idx?: TreeIndex): Re
   applyTextStyle(text, doc.map_style_overrides.text as Record<string, unknown>)
   applyBoxStyle(box, doc.map_style_overrides.box_style as Record<string, unknown>)
   // Ancestor branch (top-down từ root tới cha để nhánh gần node ghi đè nhánh xa)
-  const anc = idx ? idxAncestors(idx, topic.id) : ancestorsOf(doc, topic.id)
   for (let i = anc.length - 1; i >= 0; i--) {
     const a = anc[i]
     applyBranchInherit(text, edge, accent, a.branch_style_override as Record<string, unknown> | undefined)
     if (a.numbering?.apply_to_subtree && !topic.numbering) { /* numbering tính riêng */ }
   }
+  applyBranchInherit(text, edge, accent, topic.branch_style_override as Record<string, unknown> | undefined)
   // Topic style (cao nhất)
   applyTextStyle(text, topic.style.text as Record<string, unknown>)
+  if (topic.style.text?.wrap_width_world === null) {
+    text.wrapWidth = 240
+    text.wrapWidthExplicit = false
+  }
   applyBoxStyle(box, topic.style.box_style as Record<string, unknown>)
   applyEdgeStyle(edge, topic.style.hierarchy_edge as Record<string, unknown>)
   if (!accent.value) accent.value = theme.edge
-  // Cấp con của level-1 kế thừa accent nhưng nền vẫn theme normal (16.4)
-  if (!isCentral && !level1 && box.fill === theme.normalFill && topic.style.box_style?.fill === undefined) {
-    edge.color = edge.color || accent.value
-  }
   return { text, box, edge, accent: accent.value ?? theme.edge, inheritedFrom: 'theme' }
 }
 

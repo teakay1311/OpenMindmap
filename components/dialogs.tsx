@@ -9,7 +9,7 @@ import { decodeEmbeddedBitmap } from '../lib/io/images'
 import { inspectNativeImportId } from '../lib/storage/persistence'
 
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { useApp } from '../lib/store'
+import { isExportSnapshotCurrent, useApp, type ExportDialogState } from '../lib/store'
 import {
   buildImportPreview, ImportPreview, outlineToTopics, remapProject, detectFormat, assertImportSize,
 } from '../lib/io/importers'
@@ -21,17 +21,20 @@ import {
 import { sceneToSVG } from '../lib/scene/scene'
 import { ProjectDocV3, newProjectDoc, newTopic, getTheme, PROJECT_THEMES, uuid, LIMITS } from '../lib/core/types'
 import { getTopic, descendantsOf } from '../lib/core/tree'
-import { defaultSettings, trashList, TrashItem } from '../lib/storage/projects'
+import { defaultSettings, isValidTrashItem, trashList, TrashItem } from '../lib/storage/projects'
 import { IconBtn, Field, Row, NumberInput, ToggleField, SelectField, Segmented, TextInput } from './ui-bits'
 import { CloseIcon } from './ui-icons'
+import { LAYOUTS } from './Inspector'
 
 /* ================= shell chung ================= */
-function Modal({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: React.ReactNode; footer?: React.ReactNode; wide?: boolean }) {
+export function Modal({ title, onClose, children, footer, wide }: { title: string; onClose: () => void; children: React.ReactNode; footer?: React.ReactNode; wide?: boolean }) {
   const dialogRef = useRef<HTMLDivElement>(null)
   const projectBusy = useApp(s => s.transitionBusy)
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null
-    dialogRef.current?.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus()
+    const initial = dialogRef.current?.querySelector<HTMLElement>('[data-dialog-initial-focus]')
+      ?? dialogRef.current?.querySelector<HTMLButtonElement>('button:not([disabled])')
+    initial?.focus()
     return () => { if (previous?.isConnected) previous.focus() }
   }, [])
   useEffect(() => {
@@ -160,7 +163,9 @@ export function ImportDialog() {
     if (!preview?.nativeDoc || jsonMode !== 'open') return null
     try {
       const candidate = { ...preview.nativeDoc, name: name || preview.nativeDoc.name }
-      return inspectNativeImportId(candidate, { ignoreUpdatedAt: preview.synthesizedUpdatedAt })
+      return inspectNativeImportId(candidate, {
+        ignoreUpdatedAt: preview.synthesizedUpdatedAt, normalizedV3RevisionZero: preview.normalizedV3RevisionZero,
+      })
     } catch (e) {
       return { kind: 'collision' as const, reason: 'unreadable_target' as const, message: e instanceof Error ? e.message : 'Không kiểm tra được dữ liệu lưu trữ' }
     }
@@ -184,7 +189,10 @@ export function ImportDialog() {
                 let ok = false
                 if (preview.nativeDoc && jsonMode === 'open') {
                   const candidate = { ...preview.nativeDoc, name: name || preview.nativeDoc.name }
-                  ok = await st.openNativeDoc(candidate, { taskId: importTaskId.current, ignoreUpdatedAt: preview.synthesizedUpdatedAt })
+                  ok = await st.openNativeDoc(candidate, {
+                    taskId: importTaskId.current, ignoreUpdatedAt: preview.synthesizedUpdatedAt,
+                    normalizedV3RevisionZero: preview.normalizedV3RevisionZero,
+                  })
                   if (!ok) setCommitError('Không thể mở dự án giữ nguyên ID (có xung đột hoặc lỗi lưu). Hãy kiểm tra thông báo hoặc chọn "Nhập thành dự án mới (remap ID)".')
                 } else if (preview.nativeDoc) {
                   ok = await st.importOutline({ ...remapProject(preview.nativeDoc), name: name || preview.suggestedName })
@@ -344,31 +352,25 @@ const defaultExportOptions = (doc: ProjectDocV3): ExportOptions => ({
 })
 
 export function ExportDialog() {
-  const state = useApp((s) => s.exportOpen)
-  const doc = useApp((s) => s.doc)
-  const [opts, setOpts] = useState<ExportOptions | null>(null)
-  const [stale, setStale] = useState(false)
+  const state = useApp(s => s.exportOpen)
+  return state ? <OpenExportDialog state={state} /> : null
+}
+
+function OpenExportDialog({ state }: { state: ExportDialogState }) {
+  const doc = state.snapshot
+  const stale = useApp(s => !isExportSnapshotCurrent(s, state))
+  const [opts, setOpts] = useState<ExportOptions>(() => ({
+    ...defaultExportOptions(doc), scopeRootId: state.scopeRootId, scope: state.scopeRootId ? 'branch' : 'entire',
+  }))
+  const latestOptions = useRef(opts)
   const [busy, setBusy] = useState(false)
-
-  useEffect(() => {
-    if (state?.open && doc) {
-      setOpts({ ...defaultExportOptions(doc), scopeRootId: state.scopeRootId ?? null, scope: state.scopeRootId ? 'branch' : 'entire' })
-      setStale(false)
-    }
-     
-  }, [state?.open])
-
-  useEffect(() => {
-    if (state?.open && doc && opts) setStale(true)
-     
-  }, [doc?.document_revision])
 
   const scopeError = useMemo(() => (doc && opts ? exportScopeError(doc, opts) : null), [doc, opts])
   const analysisState = useMemo(() => {
     if (!doc || !opts) return { analysis: null as ReturnType<typeof analyzeExport> | null, error: null as string | null }
     if (scopeError) return { analysis: null, error: scopeError }
     try {
-      return { analysis: analyzeExport(doc, opts), error: null as string | null }
+      return { analysis: analyzeExport(doc, opts.format === 'json' ? { ...opts, includeDrawings: true, excludedDrawingIds: [] } : opts), error: null as string | null }
     } catch (e) {
       return { analysis: null, error: e instanceof Error ? e.message : 'Không dựng được bản xem trước' }
     }
@@ -376,9 +378,12 @@ export function ExportDialog() {
   const analysis = analysisState.analysis
   const analysisError = analysisState.error
 
-  if (!state?.open || !doc || !opts) return null
-  const close = () => { useApp.getState().closeExport(); setOpts(null) }
-  const upd = (patch: Partial<ExportOptions>) => setOpts({ ...opts, ...patch })
+  const close = () => useApp.getState().closeExport()
+  const upd = (patch: Partial<ExportOptions>) => {
+    const next = { ...latestOptions.current, ...patch }
+    latestOptions.current = next
+    setOpts(next)
+  }
 
   const isImage = opts.format === 'png' || opts.format === 'svg' || opts.format === 'pdf'
   const est = analysis && opts.format === 'png' ? estimatePNG(analysis.scene, analysis.padding, opts.pngScale) : null
@@ -393,18 +398,18 @@ export function ExportDialog() {
     setBusy(true)
     try {
       const st = useApp.getState()
-      if (st.doc !== doc || st.exportOpen !== state) throw new Error('Dự án đã thay đổi. Hãy mở lại hộp thoại Xuất.')
-      // One immutable snapshot for validation + all export formats.
-      const snapshot = structuredClone(doc)
-      const fresh = analyzeExport(snapshot, opts)
-      const ext = { json: 'mindmap.json', md: 'md', opml: 'opml', txt: 'txt', png: 'png', svg: 'svg', pdf: 'pdf' }[opts.format]
-      const fileName = `${opts.fileName || sanitizeFileName(snapshot.name)}.${ext}`
-      const stillSameProject = () => {
-        const live = useApp.getState()
-        if (live.doc !== doc || live.generation !== st.generation || live.exportOpen !== state) throw new Error('Phiên xuất đã thay đổi. Hãy mở lại hộp thoại Xuất.')
+      const verifyExport = () => {
+        if (!isExportSnapshotCurrent(useApp.getState(), state) || latestOptions.current !== opts) {
+          throw new Error('Phiên xuất đã thay đổi. Hãy kiểm tra bản xem trước rồi thử lại.')
+        }
       }
+      verifyExport()
+      const snapshot = doc
+      const ext = { json: 'mindmap.json', md: 'md', opml: 'opml', txt: 'txt', png: 'png', svg: 'svg', pdf: 'pdf' }[opts.format]
+      const baseName = sanitizeFileName(opts.fileName.trim() || snapshot.name)
+      const fileName = baseName.toLowerCase().endsWith('.' + ext) ? baseName : `${baseName}.${ext}`
       if (opts.format === 'json') {
-        download(exportJSON(snapshot, opts), fileName)
+        download(exportJSON(snapshot, { ...opts, excludedDrawingIds: [] }), fileName)
       } else if (opts.format === 'md') {
         download(exportMarkdown(snapshot, opts), fileName)
       } else if (opts.format === 'opml') {
@@ -412,18 +417,18 @@ export function ExportDialog() {
       } else if (opts.format === 'txt') {
         download(exportTXT(snapshot, opts), fileName)
       } else if (opts.format === 'svg') {
-        download(exportSVG(fresh.scene, opts, fresh.padding), fileName)
+        download(exportSVG(analysis.scene, opts, analysis.padding), fileName)
       } else if (opts.format === 'png') {
         const { rasterizeSVG } = await import('../lib/io/exporters')
-        const svg = exportSVG(fresh.scene, opts, fresh.padding)
-        const fillBg = opts.background === 'canvas' ? fresh.scene.canvasBg : opts.background === 'white' ? '#FFFFFF' : true
+        const svg = exportSVG(analysis.scene, opts, analysis.padding)
+        const fillBg = opts.background === 'canvas' ? analysis.scene.canvasBg : opts.background === 'white' ? '#FFFFFF' : true
         const canvas = await rasterizeSVG(svg, opts.pngScale, fillBg)
         const blob = await canvasToBlob(canvas)
-        stillSameProject()
+        verifyExport()
         download(blob, fileName)
       } else if (opts.format === 'pdf') {
-        const blob = await exportPDF(fresh.scene, opts, fresh.padding)
-        stillSameProject()
+        const blob = await exportPDF(analysis.scene, opts, analysis.padding)
+        verifyExport()
         download(blob, fileName)
       }
       st.toast('success', 'Đã xuất tệp', fileName)
@@ -467,7 +472,7 @@ export function ExportDialog() {
     <Modal title="Xuất tệp" onClose={close} wide
       footer={
         <>
-          {stale && <span className="mr-auto rounded-lg bg-[var(--warningSoft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--warning)]">Bản xem trước cũ — <button type="button" className="underline" onClick={() => setStale(false)}>Cập nhật</button></span>}
+          {stale && <span className="mr-auto rounded-lg bg-[var(--warningSoft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--warning)]">Bản xem trước cũ — <button type="button" className="underline" onClick={() => useApp.getState().openExport(state.scopeRootId)}>Cập nhật</button></span>}
           <button type="button" onClick={close} className="h-9 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-4 text-[13px] font-medium text-[var(--text)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--hover)]">Hủy</button>
           <button type="button" onClick={doExport} disabled={!analysis || !!analysisError || busy || stale || (opts.format === 'png' && !!est?.exceedsLimit) || (opts.format === 'pdf' && !!pdfPlan && !pdfPlan.ok)}
             className="h-9 rounded-lg bg-[var(--accent)] px-5 text-[13px] font-medium text-[var(--onAccent)] shadow-sm transition-colors hover:bg-[var(--accentStrong)] disabled:cursor-not-allowed disabled:opacity-40">
@@ -476,6 +481,7 @@ export function ExportDialog() {
         </>
       }
     >
+      {state.pendingLabel && <p role="status" className="mb-2 text-[12px] text-[var(--text2)]">Nhãn đang nhập được giữ lại. Tệp xuất dùng nhãn đã áp dụng.</p>}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
         {/* Preview 60-65% */}
         <div>
@@ -492,7 +498,7 @@ export function ExportDialog() {
             {!analysis && !isImage && <div className="max-w-full px-2 text-center text-[12px] text-[var(--danger)]">{analysisError ?? 'Không có nội dung để xuất'}</div>}
           </div>
           {/* Outliers */}
-          {analysis && analysis.outliers.length > 0 && (
+          {opts.format !== 'json' && analysis && analysis.outliers.length > 0 && (
             <div className="mt-2 rounded-lg border border-amber-400 bg-amber-400/5 p-2 text-[11.5px]">
               <div className="font-medium">Cảnh báo vùng thừa (outlier) — {analysis.outliers.length} đối tượng:</div>
               {analysis.outliers.slice(0, 5).map((o) => (
@@ -645,7 +651,7 @@ export function SettingsDialog() {
     <Modal title="Cài đặt" onClose={() => setSettingsOpen(false)} wide
       footer={
         <>
-          <button type="button" onClick={async () => { const st = useApp.getState(); if (await st.setSettings(defaultSettings())) st.toast('info', 'Đã khôi phục mặc định') }} className="mr-auto h-8 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 text-[12px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--hover)]">Khôi phục mặc định</button>
+          <button type="button" onClick={async () => { const st = useApp.getState(); const { lastProjectId: _lastProject, sessionByProject: _sessions, ...defaults } = defaultSettings(); if (await st.setSettings(defaults)) st.toast('info', 'Đã khôi phục mặc định') }} className="mr-auto h-8 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 text-[12px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--hover)]">Khôi phục mặc định</button>
           <button type="button" onClick={() => setSettingsOpen(false)} className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--panel)] px-4 text-[13px] font-medium text-[var(--text)] transition-colors hover:bg-[var(--hover)]">Đóng</button>
         </>
       }
@@ -671,11 +677,7 @@ export function SettingsDialog() {
           {(searching || tab === 'map') && (
             <SettingsGroup title="Mind Map" query={query}>
               <Field label="Bố cục mặc định cho dự án mới">
-                <SelectField value={settings.defaultLayout} options={[
-                  { value: 'balanced', label: 'Balanced' }, { value: 'logic', label: 'Logic' }, { value: 'tree', label: 'Tree' },
-                  { value: 'organization', label: 'Organization' }, { value: 'radial', label: 'Radial' }, { value: 'fishbone', label: 'Fishbone' },
-                  { value: 'timeline', label: 'Timeline' }, { value: 'freeform', label: 'Free-form' },
-                ]} onChange={(v) => setSettings({ defaultLayout: v })} />
+                <SelectField value={settings.defaultLayout} options={LAYOUTS.map(({ id, name }) => ({ value: id, label: name.split(' (')[0] }))} onChange={(v) => setSettings({ defaultLayout: v })} />
               </Field>
               <Field label="Chủ đề mặc định">
                 <SelectField value={settings.defaultTheme} options={PROJECT_THEMES.map((t) => ({ value: t.id, label: t.name }))} onChange={(v) => setSettings({ defaultTheme: v })} />
@@ -714,7 +716,14 @@ export function TrashDialog({ open, onClose }: { open: boolean; onClose: () => v
   // refresh sau restore/purge bằng counter.
   const [, force] = useState(0)
   if (!open) return null
-  const items = trashList()
+  let items: TrashItem[]
+  try { items = trashList() } catch {
+    return (
+      <Modal title="Thùng rác" onClose={onClose}>
+        <p role="alert" className="text-[13px] text-[var(--text)]">Không đọc được danh sách Thùng rác. Dữ liệu hiện có được giữ nguyên.</p>
+      </Modal>
+    )
+  }
   const restore = async (item: TrashItem) => {
     if (await useApp.getState().restoreTrash(item)) force(n => n + 1)
   }
@@ -728,19 +737,23 @@ export function TrashDialog({ open, onClose }: { open: boolean; onClose: () => v
       <p className="mb-4 text-[12.5px] leading-relaxed text-[var(--text2)]">Dự án đã xóa nằm ở đây (tối đa 50 mục gần nhất). Khôi phục sẽ đưa dự án trở lại danh sách; xóa vĩnh viễn là không thể hoàn tác.</p>
       {!items.length && <div className="rounded-lg border border-dashed border-[var(--border)] py-8 text-center text-[12px] text-[var(--text3)]">Thùng rác trống</div>}
       <div className="space-y-2">
-        {items.map((item) => (
+        {items.map((item) => {
+          const valid = isValidTrashItem(item) && items.filter(entry => entry.id === item.id).length === 1
+          return (
           <div key={item.id} className="rounded-xl border border-[var(--border)] bg-[var(--panel-2-bg)] p-3">
             <div className="flex items-center justify-between gap-2">
               <span className="truncate text-[13px] font-semibold text-[var(--text)]">{item.name}</span>
               <span className="shrink-0 text-[11px] text-[var(--text3)]">{new Date(item.deletedAt).toLocaleString('vi-VN')}</span>
             </div>
-            <div className="mt-1 text-[11.5px] text-[var(--text2)]">{item.doc.topics.length} node · xóa lúc {new Date(item.deletedAt).toLocaleTimeString('vi-VN')}</div>
+            {valid && <div className="mt-1 text-[11.5px] text-[var(--text2)]">{item.doc.topics.length} node · xóa lúc {new Date(item.deletedAt).toLocaleTimeString('vi-VN')}</div>}
+            {!valid && <p role="alert" className="mt-1 text-[12px] text-[var(--danger)]">Không xác minh được tài liệu. Mục này và dữ liệu liên kết được giữ nguyên.</p>}
             <div className="mt-2.5 flex gap-2">
-              <button type="button" onClick={() => restore(item)} className="h-8 rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--onAccent)] shadow-sm transition-colors hover:bg-[var(--accentStrong)]">Khôi phục</button>
-              <button type="button" onClick={() => purge(item)} className="h-8 rounded-lg border border-[var(--danger)] px-3 text-[12px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--dangerSoft)]">Xóa vĩnh viễn</button>
+              <button type="button" disabled={!valid} onClick={() => restore(item)} className="h-8 rounded-lg bg-[var(--accent)] px-3 text-[12px] font-medium text-[var(--onAccent)] shadow-sm transition-colors hover:bg-[var(--accentStrong)] disabled:opacity-50">Khôi phục</button>
+              <button type="button" disabled={!valid} onClick={() => purge(item)} className="h-8 rounded-lg border border-[var(--danger)] px-3 text-[12px] font-medium text-[var(--danger)] transition-colors hover:bg-[var(--dangerSoft)] disabled:opacity-50">Xóa vĩnh viễn</button>
             </div>
           </div>
-        ))}
+          )
+        })}
       </div>
     </Modal>
   )
@@ -834,7 +847,7 @@ const SHORTCUTS: [string, string][] = [
   ['Kéo node (auto layout)', 'Chuyển cha / sắp xếp thứ tự / gán bên'],
   ['Kéo node (Free-form)', 'Di chuyển tọa độ (không đổi cha)'],
   ['Space + kéo / chuột giữa', 'Pan canvas'],
-  ['Ctrl+_wheel', 'Zoom tại con trỏ'],
+  ['Ctrl+cuộn chuột', 'Zoom tại con trỏ'],
   ['Kéo chấm xanh cạnh node', 'Nối chéo (crosslink)'],
   ['V / P / H / E / L / R / O', 'Công cụ: chọn/bút/đánh dấu/tẩy/thẳng/chữ nhật/elip'],
   ['Esc', 'Hủy thao tác / thoát focus / đóng lớp trên cùng'],
@@ -881,7 +894,7 @@ export function AboutDialog({ open, onClose }: { open: boolean; onClose: () => v
         </div>
         <p className="text-[12.5px] leading-relaxed text-[var(--text2)]">
           Cài đặt web của đặc tả MindMap App V3.5: một dự án = một sơ đồ, một chủ đề trung tâm + chủ đề nổi,
-          8 bố cục, nhập 4 / xuất 7 định dạng, Command + Undo/Redo, Auto Save có xác thực ghi,
+          {LAYOUTS.length} bố cục, nhập 4 / xuất 7 định dạng, Command + Undo/Redo, Auto Save có xác thực ghi,
           Draft Journal khôi phục bản nháp, JSON schema v3 có migration v1/v2.
         </p>
       </div>

@@ -9,8 +9,13 @@ export type BranchSide = 'auto' | 'left' | 'right'
 export type LayoutKind =
   | 'balanced' | 'logic' | 'tree' | 'organization'
   | 'radial' | 'fishbone' | 'timeline' | 'freeform'
+  | 'flowchart' | 'brace' | 'concept' | 'matrix'
 export type EdgeRouting = 'curved' | 'straight' | 'elbow'
-export type ShapeKind = 'rect' | 'rounded' | 'pill'
+export type ShapeKind = 'rect' | 'rounded' | 'pill' | 'diamond'
+
+export function isManualLayout(kind: LayoutKind | undefined): boolean {
+  return kind === 'freeform' || kind === 'concept'
+}
 export type SizeMode = 'auto' | 'fixed'
 export type DashStyle = 'solid' | 'dashed' | 'dotted'
 export type ShadowPreset = 'none' | 'soft'
@@ -237,6 +242,10 @@ export const LAYOUT_DEFAULTS: Record<LayoutKind, Partial<LayoutSettings>> = {
   fishbone: { direction: 'right', node_gap: 40, branch_gap: 90, level_gap: 120, routing: 'straight' },
   timeline: { direction: 'right', node_gap: 24, level_gap: 70, routing: 'elbow' },
   freeform: { routing: 'straight' },
+  flowchart: { direction: 'top', node_gap: 32, level_gap: 76, routing: 'elbow' },
+  brace: { direction: 'right', node_gap: 28, level_gap: 76 },
+  concept: { node_gap: 48, level_gap: 88, routing: 'straight' },
+  matrix: { node_gap: 24, level_gap: 56, routing: 'elbow' },
 }
 
 export function defaultLayout(kind: LayoutKind = 'balanced'): LayoutSettings {
@@ -322,15 +331,18 @@ export interface ParseResult {
   doc: ProjectDocV3
   report: MigrateReport
   synthesizedUpdatedAt?: boolean
+  normalizedV3RevisionZero?: true
 }
 
 const nowISO = () => new Date().toISOString()
 
 function coerceLayout(raw: unknown): LayoutSettings {
   const l = (raw ?? {}) as Record<string, unknown>
-  const kind = (typeof l.kind === 'string' && LAYOUT_DEFAULTS[l.kind as LayoutKind] !== undefined
+  const kind = (typeof l.kind === 'string' && Object.hasOwn(LAYOUT_DEFAULTS, l.kind)
     ? l.kind : 'balanced') as LayoutKind
   const base = defaultLayout(kind)
+  const directions = ['both', 'left', 'right', 'top', 'bottom', 'cw', 'ccw']
+  if (l.direction != null && !directions.includes(String(l.direction))) throw new Error('Hướng bố cục không hợp lệ')
   const num = (v: unknown, d: number) => (typeof v === 'number' && isFinite(v) && v >= 0 ? v : d)
   return {
     ...base,
@@ -368,6 +380,9 @@ function normalizeTopic(raw: Record<string, unknown>, index: number, schemaVersi
 
   const style = (raw.style ?? {}) as Record<string, unknown>
   if (raw.style !== undefined && (typeof raw.style !== 'object' || raw.style === null || Array.isArray(raw.style))) throw new Error(`Trường style tại topic "${idLabel}" không hợp lệ`)
+  if (style.text != null && (typeof style.text !== 'object' || Array.isArray(style.text))) throw new Error('Style chữ không hợp lệ')
+  if (schemaVersion >= 3 && raw.role != null && !['central', 'normal', 'floating'].includes(String(raw.role))) throw new Error('Vai trò node không hợp lệ')
+  if (raw.branch_color_seed != null && (!Number.isSafeInteger(raw.branch_color_seed) || Number(raw.branch_color_seed) < 0 || Number(raw.branch_color_seed) > 255)) throw new Error('Màu nhánh không hợp lệ')
   const legacyOverride = (raw.style_override ?? {}) as Record<string, unknown>
   const text: TextStyleOverride = { ...(style.text as TextStyleOverride | undefined) }
   // v1: style_override flat
@@ -422,11 +437,21 @@ export function assertUniqueTopicIds(topics: Pick<Topic, 'id'>[]): void {
   }
 }
 
-export function parseProjectJSON(jsonText: string): ParseResult {
+export function validTopicUrl(value: string | null | undefined): string | null {
+  const candidate = value?.trim()
+  if (!candidate || /\p{Cc}/u.test(candidate) || !/^(https?:\/\/|mailto:)/i.test(candidate)) return null
+  try {
+    const url = new URL(candidate)
+    return (url.protocol === 'mailto:' ? !!url.pathname : !!url.hostname) ? candidate : null
+  } catch { return null }
+}
+
+export function parseProjectJSON(jsonText: string, { storedDepth = false } = {}): ParseResult {
   const data = JSON.parse(jsonText) as Record<string, unknown>
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Tệp dự án không hợp lệ')
   const svRaw = data.schema_version ?? data.version ?? 3
   if (typeof svRaw !== 'number' || !Number.isFinite(svRaw)) throw new Error('schema_version không hợp lệ')
+  if (data.project_id !== undefined && (typeof data.project_id !== 'string' || !data.project_id.trim())) throw new Error('ID dự án không hợp lệ')
   const sv = Math.floor(svRaw)
   if (sv > 3) throw new Error(`SCHEMA_FUTURE: schema_version ${sv} mới hơn ứng dụng (hỗ trợ tối đa 3). Không ghi đè tệp nguồn.`)
   if (data.name !== undefined && data.name !== null && typeof data.name !== 'string') throw new Error('Trường name của dự án phải là chuỗi')
@@ -434,6 +459,7 @@ export function parseProjectJSON(jsonText: string): ParseResult {
   const remapped: string[] = []
   if (!Array.isArray(data.topics)) throw new Error('Tệp thiếu danh sách topics hợp lệ')
   const rawTopics = data.topics as Record<string, unknown>[]
+  if (rawTopics.length > LIMITS.nodes) throw new Error('Tệp vượt giới hạn số node')
   if (rawTopics.length === 0) throw new Error('Tệp không có topic nào.')
   if (rawTopics.some(t => !t || typeof t !== 'object' || Array.isArray(t))) throw new Error('Topic không hợp lệ')
   const topics = rawTopics.map((t, index) => normalizeTopic(t, index, sv, warnings, remapped))
@@ -450,18 +476,27 @@ export function parseProjectJSON(jsonText: string): ParseResult {
   }
   // Đảm bảo đúng 1 central (LOCK-01)
   const centralCount = topics.filter((t) => t.role === 'central').length
-  if (sv >= 3 && centralCount > 1) {
+  if (sv >= 3 && (centralCount > 1 || topics.some(t => t.role === 'central' && t.id !== centralId))) {
     throw new Error('Tệp có nhiều hơn một central topic.')
   }
   topics.forEach((t) => {
     if (t.id !== centralId && t.role === 'central') { t.role = t.parent_id ? 'normal' : 'floating'; warnings.push(`Topic "${t.text}" đổi role central→${t.role} (chỉ được 1 central).`) }
+    if (t.id !== centralId) {
+      const expectedRole = t.parent_id === null ? 'floating' : 'normal'
+      if (sv >= 3 && t.role !== expectedRole) throw new Error('Vai trò không khớp quan hệ cha–con tại node ' + t.id)
+      if (sv < 3) t.role = expectedRole
+    }
     if (t.id === centralId) {
       if (t.parent_id !== null) throw new Error(`Central topic "${t.text}" (${t.id}) không được có parent_id.`)
+      if (sv >= 3 && t.role !== 'central' && !storedDepth) warnings.push('Đã chuẩn hóa vai trò của Chủ đề trung tâm.')
       t.role = 'central'
     }
+    if (!storedDepth && t.url) {
+      const url = validTopicUrl(t.url)
+      if (!url) warnings.push('Đã bỏ URL không hợp lệ ở node "' + t.text + '".')
+      t.url = url
+    }
   })
-  // Kiểm tra parent hợp lệ + acyclic (không tự sửa tham chiếu hỏng trong trình nhập)
-  assertValidTopicHierarchy(topics, centralId)
   // Gán stable branch seed nếu thiếu (18.4.3)
   topics.forEach((t) => { if (t.branch_color_seed === null) t.branch_color_seed = stableSeed(t.id) })
   const hasExplicitUpdatedAt = typeof data.updated_at === 'string'
@@ -483,50 +518,90 @@ export function parseProjectJSON(jsonText: string): ParseResult {
     role_style_defaults: (data.role_style_defaults ?? {}) as ProjectDocV3['role_style_defaults'],
     version_note: typeof data.version_note === 'string' ? data.version_note : null,
   }
-  assertValidImportedProject(doc)
+  const normalizedV3RevisionZero = !storedDepth && sv === 3 && data.document_revision === 0
+  if (!storedDepth && doc.document_revision === 0) {
+    doc.document_revision = 1
+    warnings.push('Đã chuẩn hóa revision của tệp về 1.')
+  }
+  assertValidImportedProject(doc, { storedDepth })
   if (sv < 3) warnings.push(`Đã chuyển đổi schema v${sv} → v3. Tệp nguồn không bị sửa; bản chuyển đổi chỉ ghi khi Lưu/Xác nhận.`)
-  return { doc, report: { from: sv, warnings, remapped: [...new Set(remapped)] }, synthesizedUpdatedAt: !hasExplicitUpdatedAt }
+  return { doc, report: { from: sv, warnings, remapped: [...new Set(remapped)] }, synthesizedUpdatedAt: !hasExplicitUpdatedAt,
+    ...(normalizedV3RevisionZero ? { normalizedV3RevisionZero: true } : {}) }
 }
 
-function assertValidTopicHierarchy(topics: Topic[], centralId: string): void {
+export function topicDepths(topics: Topic[], centralId: string): Map<string, number> {
   const byId = new Map(topics.map((t) => [t.id, t]))
+  if (!byId.has(centralId)) throw new Error('Thiếu central topic')
   for (const t of topics) {
     if (t.id === centralId && t.parent_id !== null) throw new Error(`Central topic "${t.text}" (${t.id}) không được có parent_id.`)
     if (t.parent_id !== null && !byId.has(t.parent_id)) {
       throw new Error(`Topic "${t.text}" (${t.id}) có parent_id không tồn tại: ${t.parent_id}`)
     }
   }
+  const depths = new Map<string, number>()
   for (const t of topics) {
-    const seen = new Set<string>([t.id])
-    let p = t.parent_id ? byId.get(t.parent_id) : undefined
-    while (p) {
-      if (seen.has(p.id)) {
+    const path = new Set<string>()
+    let id: string | null = t.id
+    while (id !== null && !depths.has(id)) {
+      if (path.has(id)) {
         throw new Error(`Phát hiện vòng lặp cha–con (cycle) tại topic "${t.text}" (${t.id}).`)
       }
-      seen.add(p.id)
-      p = p.parent_id ? byId.get(p.parent_id) : undefined
+      path.add(id)
+      id = byId.get(id)!.parent_id
     }
+    let depth = id === null ? -1 : depths.get(id)!
+    for (const nodeId of [...path].reverse()) depths.set(nodeId, ++depth)
+  }
+  return depths
+}
+
+export function assertDepthChange(before: ReadonlyMap<string, number>, after: ProjectDocV3, legacy?: ReadonlyMap<string, number>): void {
+  for (const [id, depth] of topicDepths(after.topics, after.central_topic_id)) {
+    if (depth > Math.max(LIMITS.depth - 1, before.get(id) ?? 0, legacy?.get(id) ?? 0)) throw new Error('Thao tác vượt giới hạn độ sâu của sơ đồ.')
+  }
+}
+
+/** Reference checks shared with stored documents that are about to be restored or destroyed. */
+export function assertProjectReferences(doc: ProjectDocV3): void {
+  const topics = new Set(doc.topics.map(topic => topic.id))
+  const links = new Set<string>()
+  for (const link of doc.crosslinks) {
+    if (!link || typeof link.id !== 'string' || !link.id || links.has(link.id)
+      || !topics.has(link.source) || !topics.has(link.target) || link.source === link.target) {
+      throw new Error('Dữ liệu nối chéo không hợp lệ')
+    }
+    links.add(link.id)
+  }
+  const assets = new Set<string>()
+  for (const asset of doc.assets) {
+    if (!asset || typeof asset.id !== 'string' || !asset.id || assets.has(asset.id)) throw new Error('Dữ liệu ảnh nhúng không hợp lệ')
+    assets.add(asset.id)
+  }
+  for (const topic of doc.topics) {
+    if (topic.image != null && !assets.has(topic.image.asset_id)) throw new Error('Tham chiếu ảnh của node không hợp lệ')
   }
 }
 
 /** Shared by preview and the two import commits; never rewrites the input. */
-export function assertValidImportedProject(doc: ProjectDocV3): void {
+export function assertValidImportedProject(doc: ProjectDocV3, { storedDepth = false } = {}): void {
   if (!Array.isArray(doc.topics) || !Array.isArray(doc.assets) || !Array.isArray(doc.drawings) || !Array.isArray(doc.crosslinks)) throw new Error('Cấu trúc dự án không hợp lệ')
+  if (typeof doc.project_id !== 'string' || !doc.project_id.trim()) throw new Error('ID dự án không hợp lệ')
+  if (doc.topics.length > LIMITS.nodes) throw new Error('Tệp vượt giới hạn số node')
+  if (!doc.layout || !Object.hasOwn(LAYOUT_DEFAULTS, doc.layout.kind) || !['both', 'left', 'right', 'top', 'bottom', 'cw', 'ccw'].includes(doc.layout.direction)) throw new Error('Bố cục không hợp lệ')
   assertUniqueTopicIds(doc.topics)
-  if (!Number.isSafeInteger(doc.document_revision) || doc.document_revision < 0) throw new Error('Revision không hợp lệ')
+  if (!Number.isSafeInteger(doc.document_revision) || doc.document_revision < (storedDepth ? 0 : 1)) throw new Error('Revision không hợp lệ')
   const ids = new Set(doc.topics.map(t => t.id))
   if (!ids.has(doc.central_topic_id)) throw new Error('Thiếu central topic')
   if (doc.topics.some(t => t.id !== doc.central_topic_id && t.role === 'central')) throw new Error('Tệp có nhiều hơn một central topic')
-  assertValidTopicHierarchy(doc.topics, doc.central_topic_id)
-  const linkIds = new Set<string>()
+  const depths = topicDepths(doc.topics, doc.central_topic_id)
+  if (!storedDepth && [...depths.values()].some(depth => depth >= LIMITS.depth)) throw new Error('Tệp vượt giới hạn độ sâu')
+  assertProjectReferences(doc)
   for (const c of doc.crosslinks) {
-    if (!c || typeof c.id !== 'string' || !c.id || linkIds.has(c.id) || !ids.has(c.source) || !ids.has(c.target) || c.source === c.target
-      || (c.label != null && typeof c.label !== 'string') || (c.color != null && typeof c.color !== 'string')
+    if ((c.label != null && typeof c.label !== 'string') || (c.color != null && typeof c.color !== 'string')
       || (c.width_world != null && (!Number.isFinite(c.width_world) || c.width_world <= 0))
       || (c.dash != null && !['solid', 'dashed', 'dotted'].includes(c.dash))
       || (c.arrow_start != null && typeof c.arrow_start !== 'boolean') || (c.arrow_end != null && typeof c.arrow_end !== 'boolean')
       || (c.waypoints != null && (!Array.isArray(c.waypoints) || c.waypoints.some(p => !p || !Number.isFinite(p.x) || !Number.isFinite(p.y))))) throw new Error('Dữ liệu nối chéo không hợp lệ')
-    linkIds.add(c.id)
   }
   const validateStyle = (style: unknown) => {
     if (style == null) return
@@ -544,19 +619,21 @@ export function assertValidImportedProject(doc: ProjectDocV3): void {
   validateStyleGroup(doc.map_style_overrides)
   if (!doc.role_style_defaults || typeof doc.role_style_defaults !== 'object' || Array.isArray(doc.role_style_defaults)) throw new Error('Style vai trò không hợp lệ')
   Object.values(doc.role_style_defaults).forEach(style => { if (style) validateStyleGroup(style) })
-  const assetIds = new Set<string>()
   for (const a of doc.assets) {
-    if (!a || typeof a.id !== 'string' || !a.id || assetIds.has(a.id) || typeof a.hash !== 'string'
+    if (typeof a.hash !== 'string'
       || !embeddedBitmap(a.data_url) || a.data_url.slice(5, a.data_url.indexOf(';')) !== a.mime
       || !Number.isSafeInteger(a.width) || !Number.isSafeInteger(a.height) || a.width < 1 || a.height < 1
       || a.width * a.height > LIMITS.imagePixels) throw new Error('Dữ liệu ảnh nhúng không hợp lệ')
-    assetIds.add(a.id)
   }
   for (const t of doc.topics) {
     if (typeof t.text !== 'string') throw new Error(`Trường text tại topic "${t.id}" không hợp lệ`)
-    if (!Number.isFinite(t.order) || (t.branch_color_seed != null && !Number.isFinite(t.branch_color_seed))) throw new Error('Thứ tự hoặc màu nhánh không hợp lệ')
+    if (!Number.isFinite(t.order) || (t.branch_color_seed != null && (!Number.isSafeInteger(t.branch_color_seed) || t.branch_color_seed < 0 || t.branch_color_seed > 255))) throw new Error('Thứ tự hoặc màu nhánh không hợp lệ')
+    const role = t.id === doc.central_topic_id ? 'central' : t.parent_id === null ? 'floating' : 'normal'
+    if (t.role !== role) throw new Error('Vai trò không khớp quan hệ cha–con tại node ' + t.id)
+    if (t.icon != null && (typeof t.icon.icon_id !== 'string' || !t.icon.icon_id || !['s', 'm', 'l'].includes(t.icon.size) || !['before_title', 'corner'].includes(t.icon.position))) throw new Error('Biểu tượng node không hợp lệ')
+    if (t.numbering != null && (!['none', 'decimal', 'dotted', 'alpha'].includes(t.numbering.format) || typeof t.numbering.apply_to_subtree !== 'boolean')) throw new Error('Đánh số node không hợp lệ')
     validateStyleGroup(t.style); validateStyle(t.style.hierarchy_edge); validateStyle(t.branch_style_override)
-    if (t.image && (!assetIds.has(t.image.asset_id) || !Number.isFinite(t.image.width_fraction)
+    if (t.image && (!Number.isFinite(t.image.width_fraction)
       || !['below', 'above', 'left', 'right'].includes(t.image.placement) || !['contain', 'cover'].includes(t.image.fit))) {
       throw new Error('Tham chiếu ảnh của node không hợp lệ')
     }

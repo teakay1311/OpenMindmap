@@ -1,9 +1,25 @@
 import { describe, expect, test } from 'bun:test'
 import { computeLayout } from '../lib/layout/engine'
 import { applyCommand, cmdBuilders } from '../lib/core/commands'
-import { LayoutKind, newProjectDoc, newTopic, ProjectDocV3 } from '../lib/core/types'
-import { buildScene } from '../lib/scene/scene'
+import { defaultLayout, LayoutKind, newProjectDoc, newTopic, parseProjectJSON, ProjectDocV3 } from '../lib/core/types'
+import { buildScene, nodeShapePath, sceneToSVG, shapeBorderAnchor } from '../lib/scene/scene'
 import { classifyAutoDragTarget } from '../lib/scene/dragTarget'
+
+test('Matrix cross-row insertion keeps the highlighted row after removing the source', () => {
+  const doc = newProjectDoc('Matrix')
+  doc.layout = defaultLayout('matrix')
+  for (const [order, id] of ['a', 'b', 'c', 'd'].entries()) {
+    doc.topics.push(newTopic({ id, text: id, parent_id: doc.central_topic_id, order }))
+  }
+  const scene = buildScene(doc)
+  const target = scene.byId.get('c')!
+  const pointer = { x: target.box.x - 4, y: target.box.y + target.box.h / 2 }
+  const result = classifyAutoDragTarget({ doc, scene, sourceIds: ['a'], startClient: { x: 0, y: 0 },
+    pointerClient: pointer, pointerWorld: pointer, zoom: 1, inActiveCanvas: true, balancedStartSide: null, hoveredNode: null })
+  expect(result).toMatchObject({ intent: 'reorder', parentId: doc.central_topic_id, index: 2 })
+  expect(result.line?.y1).toBeLessThan(pointer.y)
+  expect(result.line?.y2).toBeGreaterThan(pointer.y)
+})
 
 if (typeof globalThis.document === 'undefined') {
   Object.assign(globalThis, {
@@ -25,8 +41,11 @@ if (typeof globalThis.document === 'undefined') {
             measureText: (txt: string) => {
               const m = /(\d+(?:\.\d+)?)px/.exec(state.font)
               const px = m ? Number(m[1]) : 13
+              const width = txt.length * px * 0.56
               return {
-                width: txt.length * px * 0.56,
+                width,
+                actualBoundingBoxLeft: width / 2,
+                actualBoundingBoxRight: width / 2,
                 actualBoundingBoxAscent: px * 0.78,
                 actualBoundingBoxDescent: px * 0.22,
                 fontBoundingBoxAscent: px * 0.9,
@@ -444,4 +463,193 @@ describe('Layout polish: Fishbone spine/ribs & Tree shared busY', () => {
       }
     }
   })
+})
+
+function sample(kind: LayoutKind) {
+  const doc = newProjectDoc('Bộ phận Food')
+  doc.layout = defaultLayout(kind)
+  for (let i = 0; i < 6; i++) {
+    const id = `branch-${i}`
+    doc.topics.push(newTopic({ id, text: `Nhóm ${i + 1}`, parent_id: doc.central_topic_id, order: i }))
+    doc.topics.push(newTopic({ id: `item-${i}`, text: 'Nhiệm vụ', parent_id: id }))
+  }
+  return doc
+}
+
+function coords(path: string) {
+  return path.match(/-?\d+(?:\.\d+)?/g)!.map(Number)
+}
+
+test('horizontal routes use left and right midpoints even when the difference in height is large', () => {
+  for (const kind of ['balanced', 'logic'] as const) {
+    for (const direction of ['left', 'right'] as const) {
+      for (const routing of ['curved', 'elbow', 'straight'] as const) {
+        const doc = sample(kind)
+        Object.assign(doc.layout, { direction, routing, node_gap: 110 })
+        const scene = buildScene(doc)
+        const a = scene.byId.get(doc.central_topic_id)!.box, b = scene.byId.get('branch-0')!.box
+        const d = coords(scene.edges.find(e => e.to === 'branch-0')!.d)
+        expect(d[0]).toBeCloseTo(direction === 'left' ? a.x : a.x + a.w, 2)
+        expect(d[1]).toBeCloseTo(a.y + a.h / 2, 2)
+        expect(d.at(-2)).toBeCloseTo(direction === 'left' ? b.x + b.w : b.x, 2)
+        expect(d.at(-1)).toBeCloseTo(b.y + b.h / 2, 2)
+      }
+    }
+  }
+})
+
+test('vertical routes use top and bottom midpoints with curved and straight routing too', () => {
+  for (const direction of ['top', 'bottom'] as const) {
+    for (const routing of ['curved', 'elbow', 'straight'] as const) {
+      const doc = sample('organization')
+      Object.assign(doc.layout, { direction, routing, node_gap: 110 })
+      const scene = buildScene(doc)
+      const a = scene.byId.get(doc.central_topic_id)!.box, b = scene.byId.get('branch-0')!.box
+      const d = coords(scene.edges.find(e => e.to === 'branch-0')!.d)
+      expect(d[0]).toBeCloseTo(a.x + a.w / 2, 2)
+      expect(d[1]).toBeCloseTo(direction === 'top' ? a.y + a.h : a.y, 2)
+      expect(d.at(-2)).toBeCloseTo(b.x + b.w / 2, 2)
+      expect(d.at(-1)).toBeCloseTo(direction === 'top' ? b.y : b.y + b.h, 2)
+    }
+  }
+})
+
+test('timeline uses a single spine with milestones on alternating sides', () => {
+  const doc = sample('timeline')
+  const scene = buildScene(doc)
+  expect(scene.edges.filter(e => e.id === 'timeline-spine')).toHaveLength(1)
+  for (let i = 0; i < 6; i++) {
+    const id = `branch-${i}`
+    const b = scene.byId.get(id)!.box
+    const [x1, y1, x2, y2] = coords(scene.edges.find(e => e.to === id)!.d)
+    expect(y1).toBe(0)
+    expect(x1).toBe(x2)
+    expect(y2).toBeCloseTo(i % 2 === 0 ? b.y + b.h : b.y, 2)
+    expect(Math.sign(y2)).toBe(i % 2 === 0 ? -1 : 1)
+  }
+})
+
+test('new layouts survive JSON, produce SVG, and preserve imported topics', () => {
+  for (const kind of ['flowchart', 'brace', 'concept', 'matrix'] as const) {
+    const doc = sample(kind)
+    doc.topics[1].style.box_style = { shape: 'diamond' }
+    doc.topics[1].manual_position = { x: -460, y: -110 }
+    doc.crosslinks.push({ id: 'return', source: 'item-0', target: 'branch-0', label: 'Làm lại', arrow_end: true })
+    const before = JSON.stringify(doc)
+    const parsed = parseProjectJSON(before).doc
+    expect(parsed.layout.kind).toBe(kind)
+    const scene = buildScene(parsed)
+    expect(scene.nodes).toHaveLength(doc.topics.length)
+    expect(scene.crosslinks[0].label).toBe('Làm lại')
+    const svg = sceneToSVG(scene, { background: 'white', padding: 12 })
+    expect(svg).not.toMatch(/NaN|Infinity/)
+    expect(svg).toContain('Làm lại')
+    expect(JSON.stringify(doc)).toBe(before)
+    if (kind === 'flowchart') {
+      const decision = scene.byId.get('branch-0')!
+      expect(decision.shape).toBe('diamond')
+      expect(svg).toContain(nodeShapePath(decision.box, 'diamond', 0))
+      expect(scene.edges.find(e => e.to === 'branch-0')?.arrowEnd).toBe(true)
+      const { p2, ctrl } = scene.crosslinks[0]
+      const tip = shapeBorderAnchor(decision.box, 'diamond', 0, ctrl)
+      expect(p2.x).toBeCloseTo(tip.x, 2)
+      expect(p2.y).toBeCloseTo(tip.y, 2)
+    }
+    if (kind === 'brace') expect(scene.edges.some(e => e.id.startsWith('brace-') && e.d.includes(' C '))).toBe(true)
+    if (kind === 'concept') expect(scene.byId.get('branch-0')!.box).toMatchObject({ x: -460, y: -110 })
+    if (kind === 'matrix') {
+      const cells = scene.matrixCells!
+      expect(cells.map(c => c.topicId)).toEqual(doc.topics.filter(t => t.parent_id === doc.central_topic_id).map(t => t.id))
+      expect(cells[0].y).toBe(cells[1].y)
+      expect(cells[1].x).toBe(cells[3].x)
+      expect(cells[2].y).toBeGreaterThan(cells[0].y + cells[0].h)
+      expect(scene.edges.some(e => e.from === doc.central_topic_id)).toBe(false)
+    }
+  }
+})
+
+test('M9 auto islands avoid the bounds of a manually placed island with descendants', () => {
+  const doc = newProjectDoc('Floating layout')
+  const automatic = newTopic({ id: 'auto-island', role: 'floating', text: 'Auto', order: 1 })
+  const fixed = newTopic({ id: 'fixed-island', role: 'floating', text: 'Fixed', order: 2 })
+  const child = newTopic({ id: 'fixed-child', parent_id: fixed.id, text: 'Child' })
+  doc.topics.push(automatic, fixed, child)
+  const size = () => ({ w: 80, h: 40 })
+  const baseline = computeLayout(doc, size, doc.layout).pos.get(automatic.id)!
+  fixed.manual_position = { x: baseline.x, y: baseline.y }
+  const layout = computeLayout(doc, size, doc.layout)
+  expect(layout.pos.get(fixed.id)).toMatchObject(fixed.manual_position)
+  const fixedBottom = Math.max(...[fixed.id, child.id].map(id => {
+    const box = layout.pos.get(id)!
+    return box.y + box.h
+  }))
+  expect(layout.pos.get(automatic.id)!.y).toBeGreaterThanOrEqual(fixedBottom)
+})
+
+test('M10 Balanced branch gap responds below the default without moving the default', () => {
+  const doc = newProjectDoc('Balanced gap')
+  doc.layout.direction = 'right'
+  for (const [order, id] of ['first', 'second'].entries()) {
+    doc.topics.push(newTopic({ id, parent_id: doc.central_topic_id, order, text: id }))
+  }
+  const gap = (branch_gap: number) => {
+    const { pos } = computeLayout(doc, () => ({ w: 80, h: 40 }), { ...doc.layout, branch_gap })
+    return pos.get('second')!.y - pos.get('first')!.y - pos.get('first')!.h
+  }
+  expect(gap(0)).toBe(0)
+  expect(gap(16)).toBeGreaterThan(0)
+  expect(gap(40)).toBe(doc.layout.node_gap)
+  expect(gap(56)).toBeGreaterThan(gap(40))
+})
+
+test('M11 nested Timeline left and singleton Fishbone keep the correct insertion axis', () => {
+  const doc = newProjectDoc('Reorder')
+  const parent = newTopic({ id: 'branch', parent_id: doc.central_topic_id, text: 'Branch' })
+  doc.topics.push(parent, newTopic({ id: 'a', parent_id: parent.id, text: 'A' }),
+    newTopic({ id: 'b', parent_id: parent.id, text: 'B', order: 1 }))
+  const classify = (layout: LayoutKind) => {
+    doc.layout = { ...defaultLayout(layout), direction: 'left' }
+    const scene = buildScene(doc)
+    const a = scene.byId.get('a')!.box
+    const pointer = layout === 'timeline' ? { x: a.x - 4, y: a.y + a.h / 2 }
+      : { x: a.x + a.w / 2, y: a.y + a.h + 4 }
+    return classifyAutoDragTarget({ doc, scene, sourceIds: ['b'], startClient: { x: 0, y: 0 },
+      pointerClient: pointer, pointerWorld: pointer, zoom: 1, inActiveCanvas: true, balancedStartSide: null, hoveredNode: null })
+  }
+  expect(classify('timeline')).toMatchObject({ intent: 'reorder', parentId: parent.id, index: 0 })
+  const fish = classify('fishbone')
+  expect(fish).toMatchObject({ intent: 'reorder', parentId: parent.id, index: 0 })
+  expect(fish.line?.y1).toBe(fish.line?.y2)
+  expect(fish.line?.x1).not.toBe(fish.line?.x2)
+})
+
+test.each(['cw', 'ccw'] as const)('M11 Radial inserts in angular order (%s)', direction => {
+  const doc = newProjectDoc('Radial reorder')
+  doc.layout = { ...defaultLayout('radial'), direction }
+  for (const [order, id] of ['a', 'b', 'c', 'd', 'e'].entries()) {
+    doc.topics.push(newTopic({ id, parent_id: doc.central_topic_id, order, text: id }))
+  }
+  const scene = buildScene(doc)
+  const [c, d] = ['c', 'd'].map(id => scene.byId.get(id)!.box)
+  const pointer = { x: (c.x + c.w / 2 + d.x + d.w / 2) / 2, y: (c.y + c.h / 2 + d.y + d.h / 2) / 2 }
+  const result = classifyAutoDragTarget({ doc, scene, sourceIds: ['e'], startClient: { x: 0, y: 0 },
+    pointerClient: pointer, pointerWorld: pointer, zoom: 1, inActiveCanvas: true, balancedStartSide: null, hoveredNode: null })
+  expect(result).toMatchObject({ intent: 'reorder', parentId: doc.central_topic_id, index: 3 })
+  expect(result.line).not.toBeNull()
+})
+
+test('M12 attaching a floating branch to index zero keeps references and rejects a descendant target', () => {
+  const doc = newProjectDoc('Attach')
+  const root = doc.central_topic_id
+  doc.topics.push(newTopic({ id: 'existing', parent_id: root, text: 'Existing' }),
+    newTopic({ id: 'floating', role: 'floating', text: 'Floating' }),
+    newTopic({ id: 'kid', parent_id: 'floating', text: 'Child' }))
+  doc.crosslinks.push({ id: 'linked', source: 'kid', target: 'existing' })
+  expect(cmdBuilders.attachFloating(doc, 'floating', 'kid', 0)).toBeNull()
+  expect(cmdBuilders.attachFloating(doc, 'floating', 'missing', 0)).toBeNull()
+  expect(applyCommand(doc, cmdBuilders.attachFloating(doc, 'floating', root, 0)!).ok).toBe(true)
+  expect(doc.topics.find(t => t.id === 'floating')).toMatchObject({ parent_id: root, order: 0, role: 'normal' })
+  expect(doc.topics.find(t => t.id === 'existing')?.order).toBe(1)
+  expect(doc.topics.find(t => t.id === 'kid')?.parent_id).toBe('floating')
+  expect(doc.crosslinks).toEqual([{ id: 'linked', source: 'kid', target: 'existing' }])
 })

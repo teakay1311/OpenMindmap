@@ -1,9 +1,9 @@
-import { useApp, type AppState, type SaveStatus } from '../store'
-import { getTopic, descendantsOf } from './tree'
+import { hasCrosslinkDraft, hasUnsaved, useApp, type AppState, type SaveStatus } from '../store'
+import { buildIndex, idxAncestors, getTopic, descendantsOf } from './tree'
 import { uuid } from './types'
 import { BranchClipboard, copyBranch, pasteBranch } from './clipboard'
 import { cmdBuilders } from './commands'
-import { recentProjects, trashList } from '../storage/projects'
+import { recentProjects, trashList, type TrashItem } from '../storage/projects'
 import { download } from '../io/exporters'
 
 export type MenuCommandId =
@@ -74,13 +74,17 @@ export function getBranchClipboard(): BranchClipboard | undefined {
   return (window as unknown as { __ommClipboard?: BranchClipboard }).__ommClipboard
 }
 
+function clipboardRoots(doc: NonNullable<AppState['doc']>, ids: string[]): string[] {
+  const index = buildIndex(doc)
+  const selected = new Set(ids.filter(id => index.byId.has(id)))
+  return [...selected].filter(id => idxAncestors(index, id).every(parent => !selected.has(parent.id)))
+}
+
 export function copySelection(cut = false) {
   const st = useApp.getState()
-  if (!st.doc || !st.selection[0] || st.selection[0].startsWith('drawing:') || st.selection[0].startsWith('crosslink:')) return
+  if (!st.doc || !st.selection.length) return
   const source = st.doc
-  const roots = [...new Set(st.selection)].filter(
-    (id) => getTopic(source, id) && !st.selection.some((parent) => parent !== id && descendantsOf(source, parent).some((t) => t.id === id))
-  )
+  const roots = clipboardRoots(source, st.selection)
   if (!cut && roots.length !== 1) {
     st.toast('warn', 'Hãy chọn một nhánh để sao chép')
     return
@@ -148,19 +152,27 @@ export function hasBlockingDialogOpen(): boolean {
   return !!document.querySelector('[role="dialog"][aria-modal="true"]')
 }
 
-export function buildCatalogItems(st: AppState = useApp.getState()): CatalogItem[] {
+function readTrashItems(): TrashItem[] {
+  if (typeof localStorage === 'undefined') return []
+  try { return trashList() } catch { return [] }
+}
+
+export function buildCatalogItems(st: AppState = useApp.getState(), trash = readTrashItems()): CatalogItem[] {
+  const trashCount = trash.length
   const doc = st.doc
   const sel0 = st.selection[0]
   const topicSel = doc && sel0 && !sel0.startsWith('drawing:') && !sel0.startsWith('crosslink:') ? getTopic(doc, sel0) : undefined
-  const selectedRoots = doc
-    ? [...new Set(st.selection)].filter(
-        (id) => getTopic(doc, id) && !st.selection.some((p) => p !== id && descendantsOf(doc, p).some((t) => t.id === id))
-      )
-    : []
+  const selectedRoots = doc && st.selection.length ? clipboardRoots(doc, st.selection) : []
   const singleSelTopic = st.selection.length === 1 ? topicSel : undefined
   const isCentralSelected = !!topicSel && (topicSel.id === doc?.central_topic_id || topicSel.role === 'central')
   const cur = () => useApp.getState()
-  const trashCount = typeof localStorage !== 'undefined' ? trashList().length : 0
+  const currentSingleTopic = () => {
+    const s = cur()
+    return s.doc && s.selection.length === 1 ? getTopic(s.doc, s.selection[0]) : undefined
+  }
+  const openSingleTopicInspector = (tab: 'content' | 'attach') => {
+    if (currentSingleTopic()) cur().setInspector(true, tab)
+  }
 
   return [
     // Left column — Dự án
@@ -177,13 +189,13 @@ export function buildCatalogItems(st: AppState = useApp.getState()): CatalogItem
     { id: 'A09', group: 'Nhập và xuất', column: 'left', label: 'Xuất…', hint: 'Ctrl+E', disabled: !doc, run: () => cur().openExport() },
 
     // Chỉnh sửa
-    { id: 'A10', group: 'Chỉnh sửa', column: 'left', label: 'Hoàn tác', hint: 'Ctrl+Z', disabled: !st.past.length, run: () => cur().undo() },
+    { id: 'A10', group: 'Chỉnh sửa', column: 'left', label: 'Hoàn tác', hint: 'Ctrl+Z', disabled: !st.past.length && !hasCrosslinkDraft(st), run: () => cur().undo() },
     { id: 'A11', group: 'Chỉnh sửa', column: 'left', label: 'Làm lại', hint: 'Ctrl+Y', disabled: !st.future.length, run: () => cur().redo() },
     { id: 'A12', group: 'Chỉnh sửa', column: 'left', label: 'Sao chép nhánh', hint: 'Ctrl+C', disabled: selectedRoots.length !== 1, run: () => copySelection(false) },
     { id: 'A13', group: 'Chỉnh sửa', column: 'left', label: 'Nhân bản nhánh', hint: 'Ctrl+D', disabled: !topicSel || isCentralSelected, run: () => cur().duplicateSelection() },
     { id: 'A14', group: 'Chỉnh sửa', column: 'left', label: 'Chọn tất cả', hint: 'Ctrl+A', disabled: !doc, run: () => { const s = cur(); if (s.doc) s.setSelection(s.doc.topics.map((t) => t.id)) } },
     { id: 'A15', group: 'Chỉnh sửa', column: 'left', label: 'Chọn cả nhánh', disabled: !topicSel, run: () => { const s = cur(); const root = s.selection[0]; if (s.doc && root && getTopic(s.doc, root)) s.setSelection([root, ...descendantsOf(s.doc, root).map((d) => d.id)]) } },
-    { id: 'A16', group: 'Chỉnh sửa', column: 'left', label: 'Tìm / Thay thế…', hint: 'Ctrl+F', run: () => cur().openSearch(true) },
+    { id: 'A16', group: 'Chỉnh sửa', column: 'left', label: 'Tìm / Thay thế…', hint: 'Ctrl+F', disabled: !doc, run: () => { if (cur().doc) cur().openSearch(true) } },
 
     // Thêm chủ đề
     { id: 'A17', group: 'Thêm chủ đề', column: 'left', label: 'Chủ đề con', hint: 'Tab', disabled: !doc, run: () => cur().addChildToSelection() },
@@ -273,10 +285,10 @@ export function buildCatalogItems(st: AppState = useApp.getState()): CatalogItem
       group: 'Thuộc tính node',
       column: 'right',
       label: 'Ghi chú…',
-      disabled: !topicSel,
+      disabled: !singleSelTopic,
       run: () => {
         const s = cur()
-        const id = s.selection[0]
+        const id = currentSingleTopic()?.id
         if (!id) return
         s.setInspector(true, 'content')
         s.startEdit(id, 'notes')
@@ -291,14 +303,15 @@ export function buildCatalogItems(st: AppState = useApp.getState()): CatalogItem
       active: topicSel?.checkbox === true,
       run: () => {
         const s = cur()
-        const t = s.doc && s.selection[0] ? getTopic(s.doc, s.selection[0]) : undefined
+        const id = s.selection[0]
+        const t = s.doc && id && !id.startsWith('drawing:') && !id.startsWith('crosslink:') ? getTopic(s.doc, id) : undefined
         if (!t) return
         s.dispatch({ type: 'setProps', id: t.id, before: { checkbox: t.checkbox }, after: { checkbox: !(t.checkbox === true) } }, 'Checkbox')
       },
     },
-    { id: 'A31', group: 'Thuộc tính node', column: 'right', label: 'Ngày…', disabled: !topicSel, run: () => cur().setInspector(true, 'content') },
-    { id: 'A32', group: 'Thuộc tính node', column: 'right', label: 'Liên kết URL…', disabled: !topicSel, run: () => cur().setInspector(true, 'content') },
-    { id: 'A33', group: 'Thuộc tính node', column: 'right', label: 'Ảnh và biểu tượng…', disabled: !topicSel, run: () => cur().setInspector(true, 'attach') },
+    { id: 'A31', group: 'Thuộc tính node', column: 'right', label: 'Ngày…', disabled: !singleSelTopic, run: () => openSingleTopicInspector('content') },
+    { id: 'A32', group: 'Thuộc tính node', column: 'right', label: 'Liên kết URL…', disabled: !singleSelTopic, run: () => openSingleTopicInspector('content') },
+    { id: 'A33', group: 'Thuộc tính node', column: 'right', label: 'Ảnh và biểu tượng…', disabled: !singleSelTopic, run: () => openSingleTopicInspector('attach') },
 
     // Sắp xếp nhánh
     {
@@ -371,12 +384,12 @@ export function buildCatalogItems(st: AppState = useApp.getState()): CatalogItem
       group: 'Sắp xếp nhánh',
       column: 'right',
       label: 'Thu gọn / Mở rộng',
-      disabled: !topicSel,
+      disabled: !topicSel || !doc?.topics.some(t => t.parent_id === topicSel.id),
       active: !!topicSel?.collapsed,
       run: () => {
         const s = cur()
         const t = s.doc && s.selection[0] ? getTopic(s.doc, s.selection[0]) : undefined
-        if (!t) return
+        if (!t || !s.doc?.topics.some(child => child.parent_id === t.id)) return
         s.dispatch({ type: 'collapse', items: [{ id: t.id, value: !t.collapsed }] }, 'Thu gọn')
       },
     },
@@ -412,7 +425,7 @@ export function buildCatalogItems(st: AppState = useApp.getState()): CatalogItem
       id: 'EDIT_CUT',
       group: 'Khác',
       label: 'Cắt nhánh',
-      disabled: selectedRoots.length !== 1 || !topicSel || isCentralSelected,
+      disabled: selectedRoots.length !== 1 || selectedRoots[0] === doc?.central_topic_id,
       run: () => copySelection(true),
     },
     {
@@ -440,7 +453,7 @@ export function buildCatalogItems(st: AppState = useApp.getState()): CatalogItem
       id: 'A05_OPEN_RECENT',
       group: 'Khác',
       label: 'Mở dự án gần đây',
-      disabled: recentProjects(st.registry).length === 0,
+      disabled: recentProjects(st.registry, trash).length === 0,
       run: (targetId?: string) => {
         if (targetId) void cur().openProject(targetId)
       },
@@ -449,7 +462,8 @@ export function buildCatalogItems(st: AppState = useApp.getState()): CatalogItem
 }
 
 export function buildMenuStateSnapshot(viewSession: string, st: AppState = useApp.getState()): MenuStateSnapshot {
-  const items = buildCatalogItems(st)
+  const trash = readTrashItems()
+  const items = buildCatalogItems(st, trash)
   const commands: Record<string, MenuCommandSnapshotItem> = {}
   for (const item of items) {
     commands[item.id] = {
@@ -458,8 +472,7 @@ export function buildMenuStateSnapshot(viewSession: string, st: AppState = useAp
       ...(item.active !== undefined ? { checked: item.active } : {}),
     }
   }
-  const dirty = !!st.doc && (st.saveStatus !== 'clean' || (!!st.editor && st.editor.draft !== st.editor.baseText))
-  const trashCount = typeof localStorage !== 'undefined' ? trashList().length : 0
+  const dirty = hasUnsaved(st)
 
   return {
     version: 1,
@@ -476,8 +489,8 @@ export function buildMenuStateSnapshot(viewSession: string, st: AppState = useAp
     modalOpen: hasBlockingDialogOpen(),
     focusedField: isFocusedTextField(),
     editingNode: !!st.editor,
-    trashCount,
-    recentProjects: recentProjects(st.registry).slice(0, 8).map((m) => ({
+    trashCount: trash.length,
+    recentProjects: recentProjects(st.registry, trash).slice(0, 8).map((m) => ({
       id: m.id,
       name: m.name,
       updatedAt: m.updatedAt,

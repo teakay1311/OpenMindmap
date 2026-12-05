@@ -1,10 +1,10 @@
 /* ============================================================
  * OpenMindmap — lib/layout/engine.ts
- * 8 thuật toán bố cục L01–L08 + floating islands (SRS 11.5)
+ * Bố cục cây chính và các chủ đề nổi.
  * Thuần tính toán: nhận sizeOf, không mutate Document.
  * Cùng input (doc snapshot + metrics + options) → cùng output.
  * ============================================================ */
-import { ProjectDocV3, Topic, LayoutSettings } from '../core/types'
+import { ProjectDocV3, Topic, LayoutSettings, isManualLayout } from '../core/types'
 import { childrenOf, getTopic, rootsOf, descendantsOf, buildIndex, idxChildren, idxDescendants, TreeIndex } from '../core/tree'
 
 export interface Box { x: number; y: number; w: number; h: number } // x,y = top-left world
@@ -13,6 +13,7 @@ export interface LayoutResult {
   bounds: Box
   visibleIds: Set<string>
   hiddenCount: Map<string, number> // id của node collapsed → số descendants bị ẩn
+  matrixCells?: (Box & { topicId?: string })[]
 }
 
 export type SizeOf = (t: Topic) => { w: number; h: number }
@@ -23,11 +24,12 @@ interface RT { // cây runtime
   kids: RT[]
   subH: number // chiều cao subtree (horizontal layouts)
   subW: number // chiều rộng subtree (vertical layouts)
+  leaves: number
 }
 
 function buildRT(doc: ProjectDocV3, root: Topic, sizeOf: SizeOf, visibleIds: Set<string>, hiddenCount: Map<string, number>, idx: TreeIndex, gapNode: number): RT {
   const s = sizeOf(root)
-  const node: RT = { t: root, box: { x: 0, y: 0, w: s.w, h: s.h }, kids: [], subH: s.h, subW: s.w }
+  const node: RT = { t: root, box: { x: 0, y: 0, w: s.w, h: s.h }, kids: [], subH: s.h, subW: s.w, leaves: 1 }
   visibleIds.add(root.id)
   const kids = idxChildren(idx, root.id)
   for (const k of kids) {
@@ -41,17 +43,13 @@ function buildRT(doc: ProjectDocV3, root: Topic, sizeOf: SizeOf, visibleIds: Set
   }
   // chiều cao/rộng subtree = max(node, tổng con + gapNode)
   if (node.kids.length) {
+    node.leaves = node.kids.reduce((total, kid) => total + kid.leaves, 0)
     const sum = node.kids.reduce((a, c) => a + c.subH, 0) + (node.kids.length - 1) * gapNode
     node.subH = Math.max(node.box.h, sum)
     const sumW = node.kids.reduce((a, c) => a + c.subW, 0) + (node.kids.length - 1) * gapNode
     node.subW = Math.max(node.box.w, sumW)
   }
   return node
-}
-
-function leafCount(n: RT): number {
-  if (!n.kids.length) return 1
-  return n.kids.reduce((a, c) => a + leafCount(c), 0)
 }
 
 /* ---------- Cây ngang (Balanced/Logic): đẻ con sang trái/phải ---------- */
@@ -93,23 +91,23 @@ function radialHalfExtent(w: number, h: number, angle: number): number {
   return Math.min(tx, ty)
 }
 
-function layoutRadial(n: RT, angle: number, radius: number, span: number, gapNode: number, gapLevel: number, depth: number): void {
+function layoutRadial(n: RT, angle: number, radius: number, span: number, gapNode: number, gapLevel: number, clockwise: number): void {
   const kidNeedArc = n.kids.reduce((sum, c) => sum + Math.hypot(c.box.w, c.box.h) * 0.7 + gapNode, 0)
   const needRadius = span > 0.0001 ? kidNeedArc / span : radius
   const r = Math.max(radius, isFinite(needRadius) ? needRadius : radius)
   n.box.x = Math.cos(angle) * r - n.box.w / 2
   n.box.y = Math.sin(angle) * r - n.box.h / 2
   if (!n.kids.length) return
-  const total = leafCount(n)
-  let a0 = angle - span / 2
+  const total = n.leaves
+  let a0 = angle - clockwise * span / 2
   const parentHalf = radialHalfExtent(n.box.w, n.box.h, angle)
   for (const c of n.kids) {
-    const cSpan = (leafCount(c) / total) * span
-    const cAngle = a0 + cSpan / 2
+    const cSpan = (c.leaves / total) * span
+    const cAngle = a0 + clockwise * cSpan / 2
     const childHalf = radialHalfExtent(c.box.w, c.box.h, cAngle)
     const nextR = r + parentHalf + gapLevel + childHalf
-    layoutRadial(c, cAngle, nextR, Math.max(cSpan * 0.96, 0.05), gapNode, gapLevel, depth + 1)
-    a0 += cSpan
+    layoutRadial(c, cAngle, nextR, Math.max(cSpan * 0.96, 0.05), gapNode, gapLevel, clockwise)
+    a0 += clockwise * cSpan
   }
 }
 
@@ -134,33 +132,35 @@ function shiftRadialSubtree(node: RT, dr: number): void {
 
 function resolveRadialOverlaps(centralRT: RT, gapNode: number): void {
   const minGap = Math.min(6, Math.max(2, gapNode * 0.15))
-  const entries: { rt: RT; depth: number; branchIdx: number }[] = [{ rt: centralRT, depth: 0, branchIdx: -1 }]
-  centralRT.kids.forEach((b, bi) => {
-    const walk = (n: RT, d: number) => {
-      entries.push({ rt: n, depth: d, branchIdx: bi })
-      n.kids.forEach((k) => walk(k, d + 1))
-    }
-    walk(b, 1)
-  })
+  const entries: { rt: RT; depth: number; index: number }[] = []
+  const collect = (rt: RT, depth: number) => {
+    entries.push({ rt, depth, index: entries.length })
+    rt.kids.forEach(k => collect(k, depth + 1))
+  }
+  collect(centralRT, 0)
+  const ordered = [...entries]
   for (let iter = 0; iter < 64; iter++) {
-    let pushed = false
-    for (let i = 0; i < entries.length; i++) {
-      for (let j = i + 1; j < entries.length; j++) {
-        const A = entries[i], B = entries[j]
-        if (!boxesOverlapPad(A.rt.box, B.rt.box, minGap)) continue
-        const target = A.depth === 0 ? B.rt
-          : B.depth === 0 ? A.rt
-          : B.depth >= A.depth ? B.rt : A.rt
-        const overlapX = Math.min(A.rt.box.x + A.rt.box.w, B.rt.box.x + B.rt.box.w) - Math.max(A.rt.box.x, B.rt.box.x) + minGap
-        const overlapY = Math.min(A.rt.box.y + A.rt.box.h, B.rt.box.y + B.rt.box.h) - Math.max(A.rt.box.y, B.rt.box.y) + minGap
-        const step = Math.max(12, Math.min(overlapX, overlapY) + 4)
-        shiftRadialSubtree(target, step)
-        pushed = true
-        break
+    ordered.sort((a, b) => a.rt.box.x - b.rt.box.x)
+    let first = entries.length, second = entries.length
+    for (let i = 0; i < ordered.length; i++) {
+      const a = ordered[i]
+      const right = a.rt.box.x + a.rt.box.w + minGap
+      for (let j = i + 1; j < ordered.length && ordered[j].rt.box.x < right; j++) {
+        const b = ordered[j]
+        const low = Math.min(a.index, b.index), high = Math.max(a.index, b.index)
+        if ((low < first || low === first && high < second) && boxesOverlapPad(a.rt.box, b.rt.box, minGap)) {
+          first = low
+          second = high
+        }
       }
-      if (pushed) break
     }
-    if (!pushed) break
+    if (first === entries.length) break
+    // Preserve the previous depth-first tie break while skipping disjoint columns.
+    const a = entries[first], b = entries[second]
+    const A = a.rt.box, B = b.rt.box
+    const overlapX = Math.min(A.x + A.w, B.x + B.w) - Math.max(A.x, B.x) + minGap
+    const overlapY = Math.min(A.y + A.h, B.y + B.h) - Math.max(A.y, B.y) + minGap
+    shiftRadialSubtree(b.depth >= a.depth ? b.rt : a.rt, Math.max(12, Math.min(overlapX, overlapY) + 4))
   }
 }
 
@@ -180,6 +180,8 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
   const gapNode = layout.node_gap ?? 24
   const gapBranch = layout.branch_gap ?? 40
   const gapLevel = layout.level_gap ?? 90
+  const manual = isManualLayout(layout.kind)
+  let matrixCells: LayoutResult['matrixCells']
 
   const centralRT = buildRT(doc, central, sizeOf, visibleIds, hiddenCount, idx, gapNode)
 
@@ -187,7 +189,7 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
     let x = xCursorStart
     const baseY = mainBounds.y + mainBounds.h + (layout.root_island_gap ?? 160) * 0.4
     for (const isl of islands) {
-      if (layout.kind === 'freeform') {
+      if (manual) {
         const mp = isl.t.manual_position
         if (mp) {
           isl.box.x = mp.x
@@ -206,12 +208,15 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
       isl.box.x = x
       isl.box.y = baseY
       pos.set(isl.t.id, { ...isl.box })
-      if (layout.kind === 'tree' || layout.kind === 'organization' || layout.kind === 'timeline') {
+      if (layout.kind === 'tree' || layout.kind === 'organization' || layout.kind === 'timeline' || layout.kind === 'flowchart' || layout.kind === 'matrix') {
         layoutV(isl, 1, x, baseY + isl.box.h / 2, gapNode, Math.min(gapLevel, 60))
       } else {
         layoutBalancedRoot(isl, x + isl.box.w / 2, baseY, gapNode, Math.min(gapLevel, 60), pos)
       }
-      x += islandWidth(isl) + (layout.root_island_gap ?? 160) * 0.6
+      islandCollect(isl, pos)
+      const bounds = islandBounds(isl)
+      translateIsland(isl, x - bounds.minX, baseY - bounds.minY, pos)
+      x += bounds.maxX - bounds.minX + (layout.root_island_gap ?? 160) * 0.6
     }
     return x
   }
@@ -241,23 +246,25 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
         }
       }
       const cx = 0, cy = 0
+      const rootGap = gapBranch <= 40 ? gapNode * Math.max(0, gapBranch) / 40 : gapNode + gapBranch - 40
       centralRT.box.x = cx - centralRT.box.w / 2
       centralRT.box.y = cy - centralRT.box.h / 2
-      const stackRight = sides.right.reduce((a, c) => a + c.subH, 0) + Math.max(0, sides.right.length - 1) * gapNode
+      const stackRight = sides.right.reduce((a, c) => a + c.subH, 0) + Math.max(0, sides.right.length - 1) * rootGap
       let cursor = cy - stackRight / 2
       for (const c of sides.right) {
         layoutH(c, 1, cx + centralRT.box.w / 2 + gapLevel + c.box.w / 2, cursor + (c.subH - c.box.h) / 2, gapNode, gapLevel)
-        cursor += c.subH + gapNode
+        cursor += c.subH + rootGap
       }
-      const stackLeft = sides.left.reduce((a, c) => a + c.subH, 0) + Math.max(0, sides.left.length - 1) * gapNode
+      const stackLeft = sides.left.reduce((a, c) => a + c.subH, 0) + Math.max(0, sides.left.length - 1) * rootGap
       cursor = cy - stackLeft / 2
       for (const c of sides.left) {
         layoutH(c, -1, cx - centralRT.box.w / 2 - gapLevel - c.box.w / 2, cursor + (c.subH - c.box.h) / 2, gapNode, gapLevel)
-        cursor += c.subH + gapNode
+        cursor += c.subH + rootGap
       }
       break
     }
-    case 'logic': {
+    case 'logic':
+    case 'brace': {
       const dir: 1 | -1 = layout.direction === 'left' ? -1 : 1
       centralRT.box.x = -centralRT.box.w / 2
       centralRT.box.y = -centralRT.box.h / 2
@@ -276,7 +283,8 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
       layoutV(centralRT, dirY, -centralRT.box.w / 2, 0, gapNode, gapLevel)
       break
     }
-    case 'organization': {
+    case 'organization':
+    case 'flowchart': {
       const dirY: 1 | -1 = layout.direction === 'bottom' ? -1 : 1
       centralRT.box.x = -centralRT.box.w / 2
       centralRT.box.y = -centralRT.box.h / 2
@@ -284,22 +292,35 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
       alignOrganizationLevels(centralRT, dirY, gapLevel)
       break
     }
-    case 'radial': {
+    case 'radial':
+    case 'concept': {
       centralRT.box.x = -centralRT.box.w / 2
       centralRT.box.y = -centralRT.box.h / 2
       const start = (layout.start_angle_deg ?? -90) * (Math.PI / 180)
       const cw = layout.direction !== 'ccw'
-      const total = leafCount(centralRT) || 1
+      const total = centralRT.leaves
       let a = start
       const r0 = Math.hypot(centralRT.box.w, centralRT.box.h) / 2 + gapLevel
       for (const c of centralRT.kids) {
-        const span = (leafCount(c) / total) * Math.PI * 2
+        const span = (c.leaves / total) * Math.PI * 2
         const mid = a + (cw ? span : -span) / 2
         const childHalf = radialHalfExtent(c.box.w, c.box.h, mid)
-        layoutRadial(c, mid, r0 + childHalf, Math.abs(span) * 0.92, gapNode, gapLevel * 0.9, 1)
+        layoutRadial(c, mid, r0 + childHalf, Math.abs(span) * 0.92, gapNode, gapLevel * 0.9, cw ? 1 : -1)
         a += cw ? span : -span
       }
       resolveRadialOverlaps(centralRT, gapNode)
+      if (layout.kind === 'concept') {
+        const place = (n: RT) => {
+          if (isValidManualPosition(n.t.manual_position)) {
+            n.box.x = n.t.manual_position.x
+            n.box.y = n.t.manual_position.y
+          }
+          freeformPlaced.push({ ...n.box })
+          n.kids.forEach(place)
+        }
+        place(centralRT)
+        islandRTs.forEach(isl => seedFreeformPlaced(isl, freeformPlaced))
+      }
       break
     }
     case 'fishbone': {
@@ -406,29 +427,46 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
           return a.t.order - b.t.order // thiếu date xuống cuối theo order
         })
       }
-      centralRT.box.x = 0
+      const left = layout.direction === 'left'
+      centralRT.box.x = left ? -centralRT.box.w : 0
       centralRT.box.y = -centralRT.box.h / 2
       let cursorX = centralRT.box.w + gapLevel
-      mstones.forEach((m) => {
-        // xen kẽ trên/dưới trục: chia con theo parity giữ order (11.5 L07)
-        const above: RT[] = [], below: RT[] = []
-        m.kids.forEach((k, j) => (j % 2 === 0 ? below : above).push(k))
-        m.box.x = cursorX
-        m.box.y = -m.box.h / 2
-        pos.set(m.t.id, { ...m.box })
-        const placeCol = (list: RT[], dirY: 1 | -1) => {
-          let x = cursorX
-          let maxRight = cursorX
-          for (const c of list) {
-            layoutV(c, dirY, x + (c.subW - c.box.w) / 2, dirY * (m.box.h / 2 + gapLevel * 0.6 + c.box.h / 2), gapNode, gapLevel * 0.6)
-            maxRight = Math.max(maxRight, x + c.subW)
-            x += c.subW + gapNode
-          }
-          return maxRight
-        }
-        const rightMost = Math.max(m.box.x + m.box.w, placeCol(below, 1), placeCol(above, -1))
-        cursorX = rightMost + gapNode * 2
+      mstones.forEach((m, i) => {
+        const dirY = i % 2 === 0 ? -1 : 1
+        const x = cursorX + (m.subW - m.box.w) / 2
+        const y = dirY * (Math.max(24, gapLevel / 2) + m.box.h / 2)
+        layoutV(m, dirY, left ? -x - m.box.w : x, y, gapNode, gapLevel)
+        cursorX += m.subW + gapNode * 2
       })
+      break
+    }
+    case 'matrix': {
+      centralRT.box.x = -centralRT.box.w / 2
+      centralRT.box.y = -centralRT.box.h / 2
+      if (centralRT.t.collapsed) break
+      const inset = Math.max(18, gapNode)
+      const columnWidth = centralRT.kids.reduce((w, cell) => Math.max(w, cell.subW + inset * 2), 164)
+      const cellGap = Math.max(12, gapNode)
+      const count = Math.max(4, Math.ceil(centralRT.kids.length / 2) * 2)
+      let y = gapLevel + centralRT.box.h / 2
+      const cells: NonNullable<LayoutResult['matrixCells']> = []
+      for (let i = 0; i < count; i += 2) {
+        const row = [centralRT.kids[i], centralRT.kids[i + 1]]
+        let height = 76
+        for (const cell of row) {
+          if (!cell) continue
+          layoutV(cell, 1, -cell.box.w / 2, y + inset + cell.box.h / 2, gapNode, gapLevel)
+          alignOrganizationLevels(cell, 1, gapLevel)
+          height = Math.max(height, subtreeBottom(cell) - y + inset)
+        }
+        row.forEach((cell, col) => {
+          const cx = (col === 0 ? -1 : 1) * (columnWidth + cellGap) / 2
+          if (cell) shiftTreeX(cell, cx)
+          cells.push({ x: cx - columnWidth / 2, y, w: columnWidth, h: height, topicId: cell?.t.id })
+        })
+        y += height + cellGap
+      }
+      matrixCells = cells
       break
     }
     case 'freeform': {
@@ -452,19 +490,16 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
     pos.set(n.t.id, { ...n.box })
     n.kids.forEach(collect)
   }
-  if (layout.kind !== 'fishbone' && layout.kind !== 'timeline') collect(centralRT)
-  else {
-    collect(centralRT)
-    // fishbone/timeline: những node đã set thủ công ở trên, con sâu hơn của timeline:
-    mstonesCollect(centralRT, pos)
-  }
+  collect(centralRT)
 
   // Bounds cây chính
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
-  pos.forEach((b) => {
+  const extendBounds = (b: Box) => {
     minX = Math.min(minX, b.x); minY = Math.min(minY, b.y)
     maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h)
-  })
+  }
+  pos.forEach(extendBounds)
+  matrixCells?.forEach(extendBounds)
   if (!pos.size) { minX = 0; minY = 0; maxX = 200; maxY = 100 }
   mainBounds = { x: minX, y: minY, w: maxX - minX, h: maxY - minY }
 
@@ -475,21 +510,34 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
       pos.set(isl.t.id, { ...isl.box })
       islandCollect(isl, pos)
     })
-    if (layout.kind !== 'freeform') {
+    if (!manual) {
+      const occupied: Box[] = []
+      const automatic: RT[] = []
       for (const isl of islandRTs) {
-        if (isl.t.role === 'floating' && isl.t.parent_id === null && isValidManualPosition(isl.t.manual_position)) {
-          const mp = isl.t.manual_position
+        const mp = isl.t.manual_position
+        if (isValidManualPosition(mp)) {
           const dx = mp.x - isl.box.x
           const dy = mp.y - isl.box.y
           if (dx || dy) translateIsland(isl, dx, dy, pos, mp)
+          occupied.push(islandBox(isl))
+        } else automatic.push(isl)
+      }
+      for (const isl of automatic) {
+        const box = islandBox(isl)
+        const originalY = box.y
+        for (;;) {
+          const obstacle = occupied.find(other => boxesOverlapPad(box, other, gapNode))
+          if (!obstacle) break
+          const nextY = obstacle.y + obstacle.h + gapNode
+          if (!Number.isFinite(nextY) || nextY <= box.y) break
+          box.y = nextY
         }
+        if (box.y !== originalY) translateIsland(isl, 0, box.y - originalY, pos)
+        occupied.push(box)
       }
     }
     // recompute bounds
-    pos.forEach((b) => {
-      minX = Math.min(minX, b.x); minY = Math.min(minY, b.y)
-      maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h)
-    })
+    pos.forEach(extendBounds)
   }
 
   return {
@@ -497,25 +545,16 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
     bounds: { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
     visibleIds,
     hiddenCount,
+    matrixCells,
   }
 }
 
-function mstonesCollect(n: RT, pos: Map<string, Box>) {
-  n.kids.forEach((c) => {
-    if (!pos.has(c.t.id)) pos.set(c.t.id, { ...c.box })
-    c.kids.forEach((k) => {
-      if (!pos.has(k.t.id)) { pos.set(k.t.id, { ...k.box }); layoutVCollect(k, pos) }
-      else collectDeep(k, pos)
-    })
-  })
+function subtreeBottom(n: RT): number {
+  return n.kids.reduce((bottom, child) => Math.max(bottom, subtreeBottom(child)), n.box.y + n.box.h)
 }
-function layoutVCollect(n: RT, pos: Map<string, Box>) {
-  pos.set(n.t.id, { ...n.box })
-  n.kids.forEach((k) => layoutVCollect(k, pos))
-}
-function collectDeep(n: RT, pos: Map<string, Box>) {
-  if (!pos.has(n.t.id)) pos.set(n.t.id, { ...n.box })
-  n.kids.forEach((k) => collectDeep(k, pos))
+function shiftTreeX(n: RT, dx: number): void {
+  n.box.x += dx
+  n.kids.forEach(child => shiftTreeX(child, dx))
 }
 
 function layoutHPlain(n: RT, xAnchor: number, yTop: number, gapNode: number, gapLevel: number, pos: Map<string, Box>, dir: 1 | -1 = 1) {
@@ -565,17 +604,25 @@ function translateIsland(n: RT, dx: number, dy: number, pos: Map<string, Box>, r
 }
 function islandCollect(isl: RT, pos: Map<string, Box>) {
   isl.kids.forEach((c) => {
-    if (!pos.has(c.t.id)) collectDeep(c, pos)
+    if (pos.has(c.t.id)) return
+    pos.set(c.t.id, { ...c.box })
+    islandCollect(c, pos)
   })
 }
-function islandWidth(n: RT): number {
-  let minX = Infinity, maxX = -Infinity
+function islandBounds(n: RT) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
   const walk = (node: RT) => {
     minX = Math.min(minX, node.box.x); maxX = Math.max(maxX, node.box.x + node.box.w)
+    minY = Math.min(minY, node.box.y); maxY = Math.max(maxY, node.box.y + node.box.h)
     node.kids.forEach(walk)
   }
   walk(n)
-  return isFinite(minX) ? maxX - minX : n.box.w
+  return { minX, minY, maxX, maxY }
+}
+
+function islandBox(island: RT): Box {
+  const { minX, minY, maxX, maxY } = islandBounds(island)
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY }
 }
 
 function alignOrganizationLevels(centralRT: RT, dirY: 1 | -1, gapLevel: number): void {

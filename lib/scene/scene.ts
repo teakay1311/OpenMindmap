@@ -1,4 +1,4 @@
-import { embeddedBitmap } from '../core/types'
+import { embeddedBitmap, validTopicUrl } from '../core/types'
 /* ============================================================
  * OpenMindmap — lib/scene/scene.ts
  * SceneBuilder: Document snapshot → SceneGraph (V35-007, 14.7)
@@ -6,7 +6,7 @@ import { embeddedBitmap } from '../core/types'
  * Layer order (16.1): bg → hierarchy edges → node boxes/text/assets
  *                     → crosslinks → committed drawings → overlays(UI only)
  * ============================================================ */
-import { ProjectDocV3, Topic, DrawingObject, getTheme } from '../core/types'
+import { ProjectDocV3, Topic, DrawingObject, LayoutKind, ShapeKind, getTheme } from '../core/types'
 import { resolveStyle, ResolvedStyle, ResolvedTextStyle, numberingPrefix } from '../core/style'
 import { childrenOf, getTopic, rootsOf, buildIndex, idxChildren, idxTopic, TreeIndex } from '../core/tree'
 import { computeLayout, LayoutResult, Box, FISHBONE_RIB_SLOPE } from '../layout/engine'
@@ -26,7 +26,7 @@ export interface SceneTextStyle {
 export interface SceneNode {
   id: string
   box: Box
-  shape: 'rect' | 'rounded' | 'pill'
+  shape: ShapeKind
   r: number
   fill: string
   stroke: string
@@ -60,7 +60,7 @@ export interface SceneNode {
   collapsed: boolean
   hidden: number
 }
-export interface SceneEdge { id: string; d: string; color: string; width: number; dash: string; from: string; to: string }
+export interface SceneEdge { id: string; d: string; color: string; width: number; dash: string; from: string; to: string; arrowEnd?: boolean }
 export const CROSSLINK_LABEL_FONT = { family: 'Noto Sans, sans-serif', size: 10.5, stroke: 0.9 }
 export interface SceneCrosslink {
   id: string
@@ -93,6 +93,8 @@ export interface Scene {
   edges: SceneEdge[]
   crosslinks: SceneCrosslink[]
   drawings: SceneDrawing[]
+  matrixCells?: LayoutResult['matrixCells']
+  matrixStroke?: string
   byId: Map<string, SceneNode>
   bounds: Box
   layoutResult: LayoutResult
@@ -102,6 +104,7 @@ export interface Scene {
 export interface SceneOpts {
   includeCollapsed?: boolean // export: mở toàn bộ subtree
   includeDrawings?: boolean
+  cacheForExport?: boolean
   scopeRoot?: string | null // xuất nhánh: subtree của topic này (null = toàn bộ)
   visibleOnly?: boolean
 }
@@ -168,7 +171,7 @@ function measureNodeSinglePass(
   const leftW = extrasLeftWidth(t, st, numbering)
   const badgeCount = (t.notes ? 1 : 0) + (t.url ? 1 : 0)
   const badgeReserveW = badgeCount ? (badgeCount === 2 ? 34 : 20) : 0
-  const badgeExtraH = badgeCount ? (t.date ? 0 : (isPill ? 14 : Math.max(0, 15 - pads[2]))) : 0
+  const badgeExtraH = badgeCount ? (t.date ? 0 : (isPill || st.box.shape === 'diamond' ? 14 : Math.max(0, 15 - pads[2]))) : 0
   if (t.image?.fit === 'cover' && fixed && image.w > 0 && image.h > 0) {
     const body = measureNodeSinglePass(doc, { ...t, image: null }, st, numbering, pads, cachedMaxParW)
     const textWidth = horizontal ? body.leftW + Math.max(24, body.tb.width) + body.inset.left + body.inset.right + 8 : 0
@@ -257,6 +260,18 @@ export function measureNodeContent(doc: ProjectDocV3, t: Topic, st: ResolvedStyl
     maxParW = measureLongestParagraph(t.text || '', st.text)
   }
 
+  if (st.box.shape === 'diamond') {
+    // The centered rectangle with half the diamond's width and height fits inside all four sides.
+    const box = st.box
+    const inner = { ...st, box: { ...box, width: (box.width ?? 160) / 2, height: (box.height ?? 60) / 2, minWidth: (box.minWidth ?? 48) / 2, minHeight: (box.minHeight ?? 24) / 2 } }
+    const res = measureNodeSinglePass(doc, t, inner, numbering, basePads, maxParW)
+    const w = res.w * 2, h = res.h * 2
+    const effectivePadding: [number, number, number, number] = [
+      basePads[0] + h / 4, basePads[1] + w / 4, basePads[2] + h / 4, basePads[3] + w / 4,
+    ]
+    return { ...res, w, h, requiredW: res.requiredW * 2, requiredH: res.requiredH * 2, effectivePadding, radius: 0 }
+  }
+
   if (st.box.shape !== 'pill') {
     const res = measureNodeSinglePass(doc, t, st, numbering, basePads, maxParW)
     const ep: [number, number, number, number] = [basePads[0], basePads[1], basePads[2], basePads[3]]
@@ -331,17 +346,18 @@ export function makeSizeOf(doc: ProjectDocV3, idx = buildIndex(doc), styleMemo =
 
 /** Only changed geometry is normalized; opening/previewing old data never writes it. */
 export function fitChangedFixedNodes(before: ProjectDocV3, after: ProjectDocV3): void {
-  if (after.map_style_overrides.box_style?.size_mode !== 'fixed' && !after.topics.some(t => t.style.box_style?.size_mode === 'fixed')) return
+  if (after.map_style_overrides.box_style?.size_mode !== 'fixed'
+    && !Object.values(after.role_style_defaults ?? {}).some(style => style?.box_style?.size_mode === 'fixed')
+    && !after.topics.some(t => t.style.box_style?.size_mode === 'fixed')) return
   const oldIdx = buildIndex(before), idx = buildIndex(after)
   const oldStyles = new Map<string, ResolvedStyle>(), styles = new Map<string, ResolvedStyle>()
   const oldNumbers = buildNumbering(before, oldIdx), numbers = buildNumbering(after, idx)
-  const signature = (doc: ProjectDocV3, t: Topic, st: ResolvedStyle, number: string | undefined) => {
-    const { color: _color, strike: _strike, hAlign: _hAlign, vAlign: _vAlign, ...text } = st.text
-    const effectiveUnderline = st.box.shape === 'pill' ? text.underline : false
+  const signature = (doc: ProjectDocV3, t: Topic, st: ResolvedStyle, number: string | undefined, badges = true) => {
+    const { color: _color, hAlign: _hAlign, vAlign: _vAlign, ...text } = st.text
     const effectiveStroke = st.box.stroke !== 'none' ? st.box.strokeWidth : 0
     const a = t.image && doc.assets.find(a => a.id === t.image!.asset_id)
     return JSON.stringify([
-      t.text, { ...text, underline: effectiveUnderline },
+      t.text, text, badges && !!t.notes, badges && !!t.url,
       st.box.shape, effectiveStroke,
       st.box.sizeMode, st.box.width, st.box.height, st.box.minWidth, st.box.minHeight,
       t.image, a && [a.width, a.height], t.icon, t.checkbox != null, t.date, number,
@@ -351,7 +367,16 @@ export function fitChangedFixedNodes(before: ProjectDocV3, after: ProjectDocV3):
     const st = resolveStyle(after, t, idx, styles)
     if (st.box.sizeMode !== 'fixed') continue
     const old = idxTopic(oldIdx, t.id)
-    if (old && signature(before, old, resolveStyle(before, old, oldIdx, oldStyles), oldNumbers.get(t.id)) === signature(after, t, st, numbers.get(t.id))) continue
+    const oldStyle = old ? resolveStyle(before, old, oldIdx, oldStyles) : null
+    if (old && oldStyle) {
+      const oldNumber = oldNumbers.get(t.id), number = numbers.get(t.id)
+      if (signature(before, old, oldStyle, oldNumber) === signature(after, t, st, number)) continue
+      if (signature(before, old, oldStyle, oldNumber, false) === signature(after, t, st, number, false)) {
+        const prior = measureNodeContent(before, old, oldStyle, oldNumber)
+        // An accessory edit should not rewrite a legacy box that already needed a larger effective frame.
+        if (prior.w > (oldStyle.box.width ?? 160) || prior.h > (oldStyle.box.height ?? 60)) continue
+      }
+    }
     const measured = measureNodeContent(after, t, st, numbers.get(t.id))
     if (measured.w > 1200 || measured.h > 800) throw new Error('Nội dung vượt kích thước Cố định tối đa 1200 × 800. Hãy dùng Auto hoặc điều chỉnh cỡ chữ bằng các điều khiển hiện có.')
     const curW = st.box.width ?? 160
@@ -384,7 +409,13 @@ export function borderAnchor(b: Box, toward: { x: number; y: number }): { x: num
   return { x: cx + dx * s, y: cy + dy * s }
 }
 
-export function shapeBorderAnchor(b: Box, shape: 'rect' | 'rounded' | 'pill', r: number, toward: { x: number; y: number }): { x: number; y: number } {
+export function shapeBorderAnchor(b: Box, shape: ShapeKind, r: number, toward: Point): Point {
+  if (shape === 'diamond') {
+    const c = boxCenter(b)
+    const dx = toward.x - c.x, dy = toward.y - c.y
+    const scale = Math.abs(dx) / (b.w / 2) + Math.abs(dy) / (b.h / 2)
+    return scale > 0 ? { x: c.x + dx / scale, y: c.y + dy / scale } : c
+  }
   const rectPt = borderAnchor(b, toward)
   const cr = shape === 'rect' ? 0 : shape === 'pill' ? Math.min(b.w / 2, b.h / 2) : Math.min(Math.max(0, r), b.w / 2, b.h / 2)
   if (cr <= 0.5) return rectPt
@@ -428,21 +459,30 @@ function isDarkSurface(color: string | null | undefined, fallbackDark: boolean):
   return lum < 0.45
 }
 
+type EdgeAxis = 'h' | 'v'
+type Point = { x: number; y: number }
+
+function boxCenter(b: Box): Point {
+  return { x: b.x + b.w / 2, y: b.y + b.h / 2 }
+}
+
 function edgeD(
-  a: Box,
-  b: Box,
+  source: SceneNode,
+  target: SceneNode,
   routing: string,
-  orientation: 'h' | 'v' | 'free',
-  opts?: { layoutKind?: string; busY?: number; fishbone?: { depth: 1 | 2 | 3; headDir: 1 | -1 } }
-): { d: string; pts: { x: number; y: number }[] } {
-  if (opts?.layoutKind === 'fishbone' && opts.fishbone) {
-    const { depth, headDir } = opts.fishbone
+  axis: EdgeAxis | undefined,
+  busY?: number,
+  fishbone?: { depth: 1 | 2 | 3; headDir: 1 | -1 }
+): string {
+  const a = source.box, b = target.box
+  if (fishbone) {
+    const { depth, headDir } = fishbone
     if (depth === 1) {
       const cTipX = b.x + b.w / 2
       const cEdgeY = b.y + b.h / 2 < 0 ? b.y + b.h : b.y
       const spineX = cTipX + headDir * FISHBONE_RIB_SLOPE * Math.abs(cEdgeY)
       const p1 = { x: q(spineX), y: 0 }, p2 = { x: q(cTipX), y: q(cEdgeY) }
-      return { d: `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`, pts: [p1, p2] }
+      return `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`
     }
     if (depth === 2) {
       const cTipX = a.x + a.w / 2
@@ -451,63 +491,77 @@ function edgeD(
       const ribX = cTipX + headDir * FISHBONE_RIB_SLOPE * Math.max(0, Math.abs(cEdgeY) - Math.abs(k2MidY))
       const k2InnerX = headDir === 1 ? b.x + b.w : b.x
       const p1 = { x: q(ribX), y: q(k2MidY) }, p2 = { x: q(k2InnerX), y: q(k2MidY) }
-      return { d: `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`, pts: [p1, p2] }
+      return `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`
     }
     const p1 = { x: q(headDir === 1 ? a.x : a.x + a.w), y: q(a.y + a.h / 2) }
     const p2 = { x: q(headDir === 1 ? b.x + b.w : b.x), y: q(b.y + b.h / 2) }
     if (Math.abs(p1.y - p2.y) < 0.5) {
-      return { d: `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`, pts: [p1, p2] }
+      return `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`
     }
     const mx = q((p1.x + p2.x) / 2)
-    return { d: `M ${p1.x} ${p1.y} L ${mx} ${p1.y} L ${mx} ${p2.y} L ${p2.x} ${p2.y}`, pts: [p1, { x: mx, y: p1.y }, { x: mx, y: p2.y }, p2] }
+    return `M ${p1.x} ${p1.y} L ${mx} ${p1.y} L ${mx} ${p2.y} L ${p2.x} ${p2.y}`
   }
-  if ((opts?.layoutKind === 'organization' || opts?.layoutKind === 'tree') && routing === 'elbow') {
-    const down = b.y + b.h / 2 >= a.y + a.h / 2
-    const p1 = { x: q(a.x + a.w / 2), y: q(down ? a.y + a.h : a.y) }
-    const p2 = { x: q(b.x + b.w / 2), y: q(down ? b.y : b.y + b.h) }
-    const my = q(opts.busY ?? (p1.y + p2.y) / 2)
-    return { d: `M ${p1.x} ${p1.y} L ${p1.x} ${my} L ${p2.x} ${my} L ${p2.x} ${p2.y}`, pts: [p1, { x: p1.x, y: my }, { x: p2.x, y: my }, p2] }
+  const ac = boxCenter(a), bc = boxCenter(b)
+  const gapX = Math.max(b.x - a.x - a.w, a.x - b.x - b.w)
+  const gapY = Math.max(b.y - a.y - a.h, a.y - b.y - b.h)
+  const horizontal = axis === 'h' && gapX >= 0 || !(axis === 'v' && gapY >= 0) && gapX >= gapY
+
+  // A diagonal or overlapping pair has no fixed outlet. Intersect the actual node outlines.
+  if ((axis === undefined && routing === 'straight') || Math.max(gapX, gapY) < 0) {
+    const p1 = shapeBorderAnchor(a, source.shape, source.r, bc)
+    const p2 = shapeBorderAnchor(b, target.shape, target.r, ac)
+    return `M ${q(p1.x)} ${q(p1.y)} L ${q(p2.x)} ${q(p2.y)}`
   }
-  const ac = { x: a.x + a.w / 2, y: a.y + a.h / 2 }
-  const bc = { x: b.x + b.w / 2, y: b.y + b.h / 2 }
-  const p1 = borderAnchor(a, bc)
-  const p2 = borderAnchor(b, ac)
-  const pts = [p1, p2]
+
+  // Work in the layout's forward axis so both ends meet their respective edge at its midpoint.
+  const forward = horizontal ? 'x' : 'y'
+  const across = horizontal ? 'y' : 'x'
+  const extent = horizontal ? 'w' : 'h'
+  const dir = bc[forward] >= ac[forward] ? 1 : -1
+  const start = ac[forward] + dir * a[extent] / 2
+  const end = bc[forward] - dir * b[extent] / 2
+  const point = (along: number, offset: number) => horizontal ? `${q(along)} ${q(offset)}` : `${q(offset)} ${q(along)}`
+  const startPoint = point(start, ac[across])
+  const endPoint = point(end, bc[across])
+  if (routing === 'straight') return `M ${startPoint} L ${endPoint}`
   if (routing === 'elbow') {
-    if (orientation === 'h' || (orientation === 'free' && Math.abs(p2.x - p1.x) >= Math.abs(p2.y - p1.y))) {
-      const mx = q((p1.x + p2.x) / 2)
-      return { d: `M ${p1.x} ${p1.y} L ${mx} ${p1.y} L ${mx} ${p2.y} L ${p2.x} ${p2.y}`, pts: [p1, { x: mx, y: p1.y }, { x: mx, y: p2.y }, p2] }
-    }
-    const my = q((p1.y + p2.y) / 2)
-    return { d: `M ${p1.x} ${p1.y} L ${p1.x} ${my} L ${p2.x} ${my} L ${p2.x} ${p2.y}`, pts: [p1, { x: p1.x, y: my }, { x: p2.x, y: my }, p2] }
+    const mid = horizontal ? (start + end) / 2 : busY ?? (start + end) / 2
+    return `M ${startPoint} L ${point(mid, ac[across])} L ${point(mid, bc[across])} L ${endPoint}`
   }
-  if (routing === 'straight' || orientation === 'free') {
-    if (routing === 'curved' && orientation === 'free') {
-      const k = 0.35
-      const c1 = { x: p1.x + (p2.x - p1.x) * k, y: p1.y + (p2.y - p1.y) * k }
-      const c2 = { x: p2.x - (p2.x - p1.x) * k, y: p2.y - (p2.y - p1.y) * k }
-      return { d: `M ${p1.x} ${p1.y} C ${c1.x} ${c1.y} ${c2.x} ${c2.y} ${p2.x} ${p2.y}`, pts: [p1, c1, c2, p2] }
-    }
-    return { d: `M ${p1.x} ${p1.y} L ${p2.x} ${p2.y}`, pts }
-  }
-  // curved theo orientation
-  const k = Math.min(120, Math.max(30, (orientation === 'h' ? Math.abs(p2.x - p1.x) : Math.abs(p2.y - p1.y)) / 2))
-  if (orientation === 'h') {
-    const dir = p2.x >= p1.x ? 1 : -1
-    const c1 = { x: p1.x + dir * k, y: p1.y }
-    const c2 = { x: p2.x - dir * k, y: p2.y }
-    return { d: `M ${p1.x} ${p1.y} C ${c1.x} ${c1.y} ${c2.x} ${c2.y} ${p2.x} ${p2.y}`, pts: [p1, c1, c2, p2] }
-  }
-  const dir = p2.y >= p1.y ? 1 : -1
-  const c1 = { x: p1.x, y: p1.y + dir * k }
-  const c2 = { x: p2.x, y: p2.y - dir * k }
-  return { d: `M ${p1.x} ${p1.y} C ${c1.x} ${c1.y} ${c2.x} ${c2.y} ${p2.x} ${p2.y}`, pts: [p1, c1, c2, p2] }
+  const tangent = Math.min(120, Math.abs(end - start) / 2)
+  return `M ${startPoint} C ${point(start + dir * tangent, ac[across])} ${point(end - dir * tangent, bc[across])} ${endPoint}`
 }
 
-function orientationOf(kind: string): 'h' | 'v' | 'free' {
-  if (kind === 'balanced' || kind === 'logic') return 'h'
-  if (kind === 'tree' || kind === 'organization') return 'v'
-  return 'free'
+function orientationOf(kind: LayoutKind): EdgeAxis | undefined {
+  if (kind === 'balanced' || kind === 'logic' || kind === 'brace') return 'h'
+  if (kind === 'tree' || kind === 'organization' || kind === 'flowchart' || kind === 'timeline' || kind === 'matrix') return 'v'
+  return undefined
+}
+
+function bracePaths(parent: SceneNode, children: SceneNode[]): Map<string, string> {
+  const c = boxCenter(parent.box)
+  const tips = children.map(n => boxCenter(n.box))
+  const dir = tips[0].x >= c.x ? 1 : -1
+  const outlet = c.x + dir * parent.box.w / 2
+  const inlet = children.map(n => dir === 1 ? n.box.x : n.box.x + n.box.w)
+  const gap = Math.min(...inlet.map(x => dir * (x - outlet)))
+  if (gap <= 0) return new Map()
+  const waist = outlet + dir * gap * 0.24
+  const cap = outlet + dir * gap * 0.8
+  const top = Math.min(...tips.map(p => p.y)), bottom = Math.max(...tips.map(p => p.y))
+  const mid = (top + bottom) / 2
+  const bend = (end: number) => `C ${q(waist)} ${q(mid + (end - mid) / 3)} ${q(cap)} ${q(mid + 2 * (end - mid) / 3)} ${q(cap)} ${q(end)}`
+  const paths = new Map<string, string>()
+  const stem = (outlet + waist) / 2
+  paths.set(parent.id, `M ${q(outlet)} ${q(c.y)} L ${q(stem)} ${q(c.y)} L ${q(stem)} ${q(mid)} L ${q(waist)} ${q(mid)} ${bend(top)} M ${q(waist)} ${q(mid)} ${bend(bottom)}`)
+  children.forEach((n, i) => {
+    const y = tips[i].y
+    const end = y < mid ? top : bottom
+    const t = end === mid ? 0 : (y - mid) / (end - mid)
+    const x = waist + (cap - waist) * t * t * (3 - 2 * t)
+    paths.set(n.id, `M ${q(x)} ${q(y)} L ${q(inlet[i])} ${q(y)}`)
+  })
+  return paths
 }
 
 function dashAttr(d: string): string {
@@ -537,6 +591,7 @@ interface SceneCacheSlot {
   edgesArr: SceneEdge[]
 }
 let sceneCache: SceneCacheSlot | null = null
+let exportSceneCache: SceneCacheSlot | null = null
 
 function sameNode(a: SceneNode, b: SceneNode): boolean {
   if (a.box.x !== b.box.x || a.box.y !== b.box.y || a.box.w !== b.box.w || a.box.h !== b.box.h) return false
@@ -570,7 +625,7 @@ function sameNode(a: SceneNode, b: SceneNode): boolean {
   return true
 }
 function sameEdge(a: SceneEdge, b: SceneEdge): boolean {
-  return a.d === b.d && a.color === b.color && a.width === b.width && a.dash === b.dash && a.from === b.from && a.to === b.to
+  return a.d === b.d && a.color === b.color && a.width === b.width && a.dash === b.dash && a.from === b.from && a.to === b.to && a.arrowEnd === b.arrowEnd
 }
 function sameCrosslink(a: SceneCrosslink, b: SceneCrosslink): boolean {
   return a.d === b.d && a.color === b.color && a.width === b.width && a.dash === b.dash
@@ -603,6 +658,7 @@ export function buildScene(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
 }
 
 function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
+  const cache = opts.cacheForExport ? exportSceneCache : sceneCache
   const theme = getTheme(doc.theme_id)
   // Index O(1) của doc GỐC (style luôn resolve theo doc gốc)
   const docIdx = buildIndex(doc)
@@ -640,7 +696,7 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
 
   const nodes: SceneNode[] = []
   const byId = new Map<string, SceneNode>()
-  const prevNodes = sceneCache?.nodes ?? null
+  const prevNodes = cache?.nodes ?? null
   const nextNodeCache = new Map<string, SceneNode>()
   const themeDark = isDarkSurface(theme.canvas, false)
 
@@ -678,15 +734,16 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
     const textTop = contentTop + verticalOffset + measured.inset.top
     const textAreaH = Math.max(16, tb.height)
     const darkNode = isDarkSurface(st.box.fill, themeDark)
-    const badgeY = st.box.shape === 'pill' ? q(by + py - padB - 6) : q(by + py - 8)
-    const noteX = st.box.shape === 'pill' ? q(bx + px - padR - 6) : q(bx + px - 10)
-    const urlX = st.box.shape === 'pill' ? q(noteX - (t.notes ? 14 : 0)) : q(bx + px - (t.notes ? 24 : 10))
+    const insetBadges = st.box.shape === 'pill' || st.box.shape === 'diamond'
+    const badgeY = insetBadges ? q(by + py - padB - 6) : q(by + py - 8)
+    const noteX = insetBadges ? q(bx + px - padR - 6) : q(bx + px - 10)
+    const urlX = insetBadges ? q(noteX - (t.notes ? 14 : 0)) : q(bx + px - (t.notes ? 24 : 10))
     const node: SceneNode = {
       id: t.id,
       box: { x: bx, y: by, w: px, h: py },
       requestedBox: st.box.sizeMode === 'fixed' ? { w: st.box.width ?? 160, h: st.box.height ?? 60 } : undefined,
       shape: st.box.shape,
-      r: st.box.shape === 'pill' ? q(pillRadius(px, py)) : st.box.cornerRadius,
+      r: measured.radius,
       effectivePadding: measured.effectivePadding,
       notePos: t.notes ? { x: noteX, y: badgeY } : undefined,
       urlPos: t.url ? { x: urlX, y: badgeY } : undefined,
@@ -721,10 +778,10 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
         borderColor: darkNode ? '#94A3B8' : '#64748B',
       } : undefined,
       numbering: numbering.get(t.id) ? { text: numbering.get(t.id)!, x: contentX + (t.icon ? iconSize + 6 : 0) + (cbSize ? cbSize + 6 : 0), y: textTop } : undefined,
-      dateText: t.date ? { text: t.date, x: bx + padL, y: contentBottom + 2 } : undefined,
+      dateText: t.date ? { text: t.date, x: bx + padL, y: by + py - padB - badgeExtraH - dateH + 2 } : undefined,
       image: t.image ? imageRect(doc, t, st, box, vertImg, { w: imgW, h: imgH2 }, badgeExtraH, measured.effectivePadding) : undefined,
       hasNote: !!t.notes,
-      hasUrl: !!t.url,
+      hasUrl: !!validTopicUrl(t.url),
       edgeColor: st.edge.color,
       edgeWidth: st.edge.width,
       edgeRouting: st.edge.routing,
@@ -743,8 +800,11 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
   }
 
   // Hierarchy edges
+  const kind = layoutDoc.layout.kind
+  const centralId = scopeDoc.central_topic_id
+  const centralNode = byId.get(centralId)
   const orgBusY = new Map<string, number>()
-  if (layoutDoc.layout.kind === 'organization' || layoutDoc.layout.kind === 'tree') {
+  if (kind === 'organization' || kind === 'tree' || kind === 'flowchart' || kind === 'matrix') {
     const closestChildY = new Map<string, number>()
     for (const t of scopeDoc.topics) {
       if (!t.parent_id) continue
@@ -769,7 +829,7 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
   }
   const fishboneHeadDir: 1 | -1 = layoutDoc.layout.direction === 'left' ? -1 : 1
   const mainDepth = new Map<string, number>()
-  if (layoutDoc.layout.kind === 'fishbone') {
+  if (kind === 'fishbone') {
     mainDepth.set(scopeDoc.central_topic_id, 0)
     const walkDepth = (pid: string, d: number) => {
       for (const ch of idxChildren(scopeIdx, pid)) {
@@ -780,35 +840,69 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
     walkDepth(scopeDoc.central_topic_id, 1)
   }
   const edges: SceneEdge[] = []
-  const prevEdges = sceneCache?.edges ?? null
+  const prevEdges = cache?.edges ?? null
   const nextEdgeCache = new Map<string, SceneEdge>()
-  if (layoutDoc.layout.kind === 'fishbone') {
-    const centralId = scopeDoc.central_topic_id
-    const cenNode = byId.get(centralId)
-    const cenTopic = getTopic(doc, centralId)
+  const addEdge = (edge: SceneEdge) => {
+    const prev = prevEdges?.get(edge.id)
+    const stable = prev && sameEdge(prev, edge) ? prev : edge
+    edges.push(stable)
+    nextEdgeCache.set(edge.id, stable)
+  }
+  if (kind === 'fishbone' && centralNode) {
     const catNodes = idxChildren(scopeIdx, centralId).map((c) => byId.get(c.id)).filter((n): n is SceneNode => !!n)
-    if (cenNode && cenTopic && catNodes.length > 0) {
+    if (catNodes.length > 0) {
       const spineXs = catNodes.map((b) => {
         const cTipX = b.box.x + b.box.w / 2
         const cEdgeY = b.box.y + b.box.h / 2 < 0 ? b.box.y + b.box.h : b.box.y
         return cTipX + fishboneHeadDir * FISHBONE_RIB_SLOPE * Math.abs(cEdgeY)
       })
       const tailX = q(fishboneHeadDir === 1 ? Math.min(...spineXs) - 44 : Math.max(...spineXs) + 44)
-      const headX = q(fishboneHeadDir === 1 ? cenNode.box.x : cenNode.box.x + cenNode.box.w)
-      const cenSt = resolveStyle(doc, cenTopic, docIdx, styleMemo)
-      const spineEdge: SceneEdge = {
+      const headX = q(fishboneHeadDir === 1 ? centralNode.box.x : centralNode.box.x + centralNode.box.w)
+      addEdge({
         id: 'fishbone-spine',
         d: `M ${tailX} 0 L ${headX} 0`,
-        color: cenSt.edge.color,
-        width: Math.max(3, q(cenSt.edge.width * 1.4)),
+        color: centralNode.edgeColor,
+        width: Math.max(3, q(centralNode.edgeWidth * 1.4)),
         dash: 'solid',
         from: centralId,
         to: centralId,
-      }
-      const prev = prevEdges?.get('fishbone-spine')
-      const stable = prev && sameEdge(prev, spineEdge) ? prev : spineEdge
-      edges.push(stable)
-      nextEdgeCache.set('fishbone-spine', stable)
+      })
+    }
+  }
+  if (kind === 'timeline' && centralNode) {
+    const markers = idxChildren(scopeIdx, centralId).flatMap(t => {
+      const n = byId.get(t.id)
+      return n ? [boxCenter(n.box).x] : []
+    })
+    if (markers.length) {
+      const left = layoutDoc.layout.direction === 'left'
+      const start = left ? centralNode.box.x : centralNode.box.x + centralNode.box.w
+      const end = left ? Math.min(...markers) - 30 : Math.max(...markers) + 30
+      addEdge({
+        id: 'timeline-spine', d: `M ${q(start)} 0 L ${q(end)} 0`,
+        color: centralNode.edgeColor, width: centralNode.edgeWidth, dash: 'solid',
+        from: centralId, to: centralId, arrowEnd: true,
+      })
+    }
+  }
+  const braceBranches = new Map<string, string>()
+  if (kind === 'brace') {
+    for (const parent of nodes) {
+      const kids = idxChildren(scopeIdx, parent.id).map(t => byId.get(t.id)).filter((n): n is SceneNode => !!n)
+      if (kids.length < 2) continue
+      const paths = bracePaths(parent, kids)
+      const trunk = paths.get(parent.id)
+      if (!trunk) continue
+      addEdge({ id: `brace-${parent.id}`, d: trunk, color: parent.edgeColor, width: parent.edgeWidth, dash: 'solid', from: parent.id, to: parent.id })
+      for (const kid of kids) braceBranches.set(kid.id, paths.get(kid.id)!)
+    }
+  }
+  const explicitLinks = new Map<string, Set<string>>()
+  if (kind === 'flowchart' || kind === 'concept') {
+    for (const { source, target } of scopeDoc.crosslinks) {
+      const targets = explicitLinks.get(source) ?? new Set<string>()
+      targets.add(target)
+      explicitLinks.set(source, targets)
     }
   }
   for (const t of scopeDoc.topics) {
@@ -816,23 +910,27 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
     const a = byId.get(t.parent_id)
     const b = byId.get(t.id)
     if (!a || !b) continue
+    if (kind === 'matrix' && a.id === centralId) continue
+    if (explicitLinks.get(a.id)?.has(b.id) || (kind === 'concept' && explicitLinks.get(b.id)?.has(a.id))) continue
     const st = resolveStyle(doc, t, docIdx, styleMemo)
-    const fbDepth = layoutDoc.layout.kind === 'fishbone' ? mainDepth.get(t.id) : undefined
-    const { d } = edgeD(a.box, b.box, st.edge.routing, orientation, {
-      layoutKind: layoutDoc.layout.kind,
-      busY: orgBusY.get(t.parent_id),
-      fishbone: fbDepth !== undefined ? { depth: fbDepth === 1 ? 1 : fbDepth === 2 ? 2 : 3, headDir: fishboneHeadDir } : undefined,
+    const depth = mainDepth.get(t.id)
+    const fishbone = depth !== undefined ? { depth: Math.min(depth, 3) as 1 | 2 | 3, headDir: fishboneHeadDir } : undefined
+    let d = braceBranches.get(t.id)
+    if (kind === 'timeline' && a.id === centralId) {
+      const x = q(boxCenter(b.box).x)
+      const y = b.box.y < 0 ? b.box.y + b.box.h : b.box.y
+      d = `M ${x} 0 L ${x} ${q(y)}`
+    }
+    d ??= edgeD(a, b, st.edge.routing, orientation, orgBusY.get(t.parent_id), fishbone)
+    addEdge({
+      id: `e-${t.id}`, d, color: st.edge.color, width: st.edge.width, dash: st.edge.dash, from: t.parent_id, to: t.id,
+      arrowEnd: kind === 'flowchart' || kind === 'organization',
     })
-    const edge: SceneEdge = { id: `e-${t.id}`, d, color: st.edge.color, width: st.edge.width, dash: st.edge.dash, from: t.parent_id, to: t.id }
-    const prev = prevEdges?.get(`e-${t.id}`)
-    const stable = prev && sameEdge(prev, edge) ? prev : edge
-    edges.push(stable)
-    nextEdgeCache.set(`e-${t.id}`, stable)
   }
 
   // Crosslinks (border-anchored quadratic curve + collision-free label placement)
   const crosslinks: SceneCrosslink[] = []
-  const prevCross = sceneCache?.crosslinks ?? null
+  const prevCross = cache?.crosslinks ?? null
   const nextCrossCache = new Map<string, SceneCrosslink>()
   const placedLabels: Box[] = []
   const labelBg = themeDark ? '#1E293B' : '#FFFFFF'
@@ -931,7 +1029,7 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
 
   // Drawings (world-space, LOCK-07, sorted stably by layer_order)
   const drawings: SceneDrawing[] = []
-  const prevDraw = sceneCache?.drawings ?? null
+  const prevDraw = cache?.drawings ?? null
   const nextDrawCache = new Map<string, SceneDrawing>()
   const branchBounds = opts.scopeRoot && opts.includeDrawings !== false && doc.drawings.length
     ? computeBounds(nodes, edges, [], crosslinks) : null
@@ -958,14 +1056,17 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
   // Tái dụng chính mảng nodes/edges khi toàn bộ phần tử giữ nguyên nhận dạng
   // → các layer memo bên Canvas được bỏ qua hoàn toàn khi scene không đổi hình ảnh
   let nodesStable = nodes
-  if (sceneCache && sceneCache.nodesArr.length === nodes.length && nodes.every((n, i) => n === sceneCache!.nodesArr[i])) nodesStable = sceneCache.nodesArr
+  if (cache && cache.nodesArr.length === nodes.length && nodes.every((n, i) => n === cache.nodesArr[i])) nodesStable = cache.nodesArr
   let edgesStable = edges
-  if (sceneCache && sceneCache.edgesArr.length === edges.length && edges.every((e, i) => e === sceneCache!.edgesArr[i])) edgesStable = sceneCache.edgesArr
-  sceneCache = { nodes: nextNodeCache, edges: nextEdgeCache, crosslinks: nextCrossCache, drawings: nextDrawCache, nodesArr: nodesStable, edgesArr: edgesStable }
+  if (cache && cache.edgesArr.length === edges.length && edges.every((e, i) => e === cache.edgesArr[i])) edgesStable = cache.edgesArr
+  const nextCache = { nodes: nextNodeCache, edges: nextEdgeCache, crosslinks: nextCrossCache, drawings: nextDrawCache, nodesArr: nodesStable, edgesArr: edgesStable }
+  if (opts.cacheForExport) exportSceneCache = nextCache
+  else sceneCache = nextCache
 
   // Bounds (14.7: gồm stroke, text, ảnh, drawings)
-  const bounds = computeBounds(nodes, edges, drawings, crosslinks)
-  return { nodes: nodesStable, edges: edgesStable, crosslinks, drawings, byId, bounds, layoutResult, canvasBg: theme.canvas }
+  const matrixCells = layoutResult.matrixCells
+  const bounds = computeBounds(nodes, edges, drawings, crosslinks, matrixCells)
+  return { nodes: nodesStable, edges: edgesStable, crosslinks, drawings, matrixCells, matrixStroke: themeDark ? '#64748B' : '#94A3B8', byId, bounds, layoutResult, canvasBg: theme.canvas }
 }
 
 function imgDims(doc: ProjectDocV3, t: Topic, st: ResolvedStyle): { w: number; h: number } {
@@ -996,14 +1097,16 @@ function imageRect(
   if (!a || !embeddedBitmap(a.data_url)) return undefined
   const [padT, padR, padB, padL] = effPads
   const fit = t.image!.fit
+  const dateHeight = t.date ? 14 * PT_TO_WORLD : 0
+  const contentH = box.h - padT - padB - badgeExtraH - dateHeight
   if (vert) {
-    return { href: a.data_url, fit, x: q(box.x + padL), y: q(t.image!.placement === 'below' ? box.y + box.h - padB - badgeExtraH - vert.h : box.y + padT), w: q(vert.w), h: q(vert.h) }
+    return { href: a.data_url, fit, x: q(box.x + padL), y: q(t.image!.placement === 'below' ? box.y + box.h - padB - badgeExtraH - dateHeight - vert.h : box.y + padT), w: q(vert.w), h: q(vert.h) }
   }
   if (t.image!.placement === 'left') {
-    return { href: a.data_url, fit, x: q(box.x + padL), y: q(box.y + box.h / 2 - horiz.h / 2), w: q(horiz.w), h: q(horiz.h) }
+    return { href: a.data_url, fit, x: q(box.x + padL), y: q(box.y + padT + (contentH - horiz.h) / 2), w: q(horiz.w), h: q(horiz.h) }
   }
   if (t.image!.placement === 'right') {
-    return { href: a.data_url, fit, x: q(box.x + box.w - padR - horiz.w), y: q(box.y + box.h / 2 - horiz.h / 2), w: q(horiz.w), h: q(horiz.h) }
+    return { href: a.data_url, fit, x: q(box.x + box.w - padR - horiz.w), y: q(box.y + padT + (contentH - horiz.h) / 2), w: q(horiz.w), h: q(horiz.h) }
   }
   return undefined
 }
@@ -1019,12 +1122,14 @@ function drawingD(obj: DrawingObject): string {
     if (obj.kind === 'rect') return `M ${x} ${y} h ${w} v ${h} h ${-w} Z`
     return `M ${x + w / 2} ${y} a ${w / 2} ${h / 2} 0 1 0 0.01 0 Z`
   }
-  let d = `M ${pts[0].x} ${pts[0].y}`
+  const first = `${pts[0].x} ${pts[0].y}`
+  if (pts.length === 1) return `M ${first} L ${first}`
+  let d = `M ${first}`
   for (let i = 1; i < pts.length; i++) d += ` L ${pts[i].x} ${pts[i].y}`
   return d
 }
 
-export function computeBounds(nodes: SceneNode[], edges: SceneEdge[], drawings: SceneDrawing[], crosslinks: SceneCrosslink[]): Box {
+export function computeBounds(nodes: SceneNode[], edges: SceneEdge[], drawings: SceneDrawing[], crosslinks: SceneCrosslink[], cells: Box[] = []): Box {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
   const push = (x: number, y: number) => {
     if (!isFinite(x) || !isFinite(y)) return
@@ -1037,6 +1142,10 @@ export function computeBounds(nodes: SceneNode[], edges: SceneEdge[], drawings: 
     if (n.image) { push(n.image.x, n.image.y); push(n.image.x + n.image.w, n.image.y + n.image.h) }
     push(n.textBounds.x, n.textBounds.y)
     push(n.textBounds.x + n.textBounds.w, n.textBounds.y + n.textBounds.h)
+  })
+  cells.forEach(b => {
+    push(b.x - 1, b.y - 1)
+    push(b.x + b.w + 1, b.y + b.h + 1)
   })
   edges.forEach((e) => {
     const nums = e.d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
@@ -1098,17 +1207,20 @@ export function sceneToSVG(scene: Scene, opts: SVGOptions): string {
   }
   // 1a. back drawings (layer_order < 0)
   for (const dr of scene.drawings) if (dr.obj.layer_order < 0) parts.push(drawingSVG(dr))
+  for (const b of scene.matrixCells ?? []) {
+    parts.push(`<rect x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="10" fill="none" stroke="${svgPaint(scene.matrixStroke)}" stroke-width="1.2"${b.topicId ? '' : ' stroke-dasharray="5 4"'}/>`)
+  }
   // 1b. hierarchy edges
   parts.push('<g>')
   for (const e of scene.edges) {
     const da = dashAttr(e.dash)
-    parts.push(`<path d="${esc(String(e.d))}" fill="none" stroke="${svgPaint(e.color)}" stroke-width="${esc(String(e.width))}"${da ? ` stroke-dasharray="${da}"` : ''} stroke-linecap="round"/>`)
+    parts.push(`<path d="${esc(String(e.d))}" fill="none" stroke="${svgPaint(e.color)}" stroke-width="${esc(String(e.width))}"${da ? ` stroke-dasharray="${da}"` : ''} stroke-linecap="round" stroke-linejoin="round"/>` + arrowSVG(e.d, !!e.arrowEnd, e.color))
   }
   parts.push('</g>')
   // 1c. crosslink paths + arrowheads (under node boxes)
   for (const c of scene.crosslinks) {
     const da = dashAttr(c.dash)
-    parts.push(`<path d="${esc(String(c.d))}" fill="none" stroke="${svgPaint(c.color)}" stroke-width="${esc(String(c.width))}"${da ? ` stroke-dasharray="${da}"` : ''}/>` + arrowSVG(c.d, c.arrowEnd, c.color) + arrowSVGStart(c.d, c.arrowStart, c.color))
+    parts.push(`<path d="${esc(String(c.d))}" fill="none" stroke="${svgPaint(c.color)}" stroke-width="${esc(String(c.width))}"${da ? ` stroke-dasharray="${da}"` : ''}/>` + arrowSVG(c.d, c.arrowEnd, c.color) + arrowSVG(c.d, c.arrowStart, c.color, false))
   }
   // 2. nodes
   for (const [index, n] of scene.nodes.entries()) {
@@ -1132,10 +1244,7 @@ export function sceneToSVG(scene: Scene, opts: SVGOptions): string {
 function nodeSVG(n: SceneNode, index: number): string {
   const parts: string[] = []
   const { box } = n
-  let shapeD = ''
-  if (n.shape === 'rect') shapeD = `M ${box.x} ${box.y} h ${box.w} v ${box.h} h ${-box.w} Z`
-  else if (n.shape === 'pill') shapeD = pillPath(box)
-  else shapeD = roundRectPath(box, Math.min(n.r, box.w / 2, box.h / 2))
+  const shapeD = nodeShapePath(box, n.shape, n.r)
   if (n.shadow) {
     parts.push(`<path d="${shapeD}" transform="translate(3,4)" fill="rgba(15,23,42,0.10)"/>`)
   }
@@ -1196,27 +1305,34 @@ function roundRectPath(b: Box, r: number): string {
 export function pillPath(b: Box): string {
   return roundRectPath(b, pillRadius(b.w, b.h))
 }
-function arrowSVG(d: string, on: boolean, color: string): string {
-  if (!on) return ''
-  const nums = d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
-  const n = nums.length
-  const x2 = nums[n - 2], y2 = nums[n - 1]
-  const x1 = nums[n - 4], y1 = nums[n - 3]
-  return arrowAt(x1, y1, x2, y2, color)
+export function nodeShapePath(b: Box, shape: ShapeKind, radius: number): string {
+  if (shape === 'rect') return `M ${b.x} ${b.y} h ${b.w} v ${b.h} h ${-b.w} Z`
+  if (shape === 'pill') return pillPath(b)
+  if (shape === 'diamond') {
+    const c = boxCenter(b)
+    return `M ${c.x} ${b.y} L ${b.x + b.w} ${c.y} L ${c.x} ${b.y + b.h} L ${b.x} ${c.y} Z`
+  }
+  return roundRectPath(b, Math.min(radius, b.w / 2, b.h / 2))
 }
-function arrowSVGStart(d: string, on: boolean, color: string): string {
-  if (!on) return ''
-  const nums = d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
-  const x2 = nums[0], y2 = nums[1]
-  const x1 = nums[2], y1 = nums[3]
-  return arrowAt(x1, y1, x2, y2, color)
+function arrowSVG(d: string, on: boolean, color: string, end = true): string {
+  const tip = on ? arrowShapePath(d, end) : null
+  return tip ? `<path d="${tip}" fill="none" stroke="${svgPaint(color)}" stroke-width="1.8" stroke-linecap="round"/>` : ''
 }
-function arrowAt(x1: number, y1: number, x2: number, y2: number, color: string): string {
+
+export function arrowShapePath(d: string, end: boolean): string | null {
+  const nums = d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+  const length = nums.length
+  if (length < 4 || length % 2 !== 0 || nums.some(n => !Number.isFinite(n))) return null
+  const x2 = end ? nums[length - 2] : nums[0]
+  const y2 = end ? nums[length - 1] : nums[1]
+  const x1 = end ? nums[length - 4] : nums[2]
+  const y1 = end ? nums[length - 3] : nums[3]
+  if (Math.hypot(x2 - x1, y2 - y1) < 0.01) return null
   const ang = Math.atan2(y2 - y1, x2 - x1)
   const len = 9
   const a1 = { x: x2 - len * Math.cos(ang - 0.45), y: y2 - len * Math.sin(ang - 0.45) }
   const a2 = { x: x2 - len * Math.cos(ang + 0.45), y: y2 - len * Math.sin(ang + 0.45) }
-  return `<path d="M ${a1.x} ${a1.y} L ${x2} ${y2} L ${a2.x} ${a2.y}" fill="none" stroke="${svgPaint(color)}" stroke-width="1.8" stroke-linecap="round"/>`
+  return `M ${a1.x} ${a1.y} L ${x2} ${y2} L ${a2.x} ${a2.y}`
 }
 function noteBadge(x: number, y: number): string {
   return `<g transform="translate(${x},${y})"><path d="${NOTE_BADGE_PATH}" fill="#F59E0B" stroke="#B45309" stroke-width="0.6"/></g>`

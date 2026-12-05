@@ -10,10 +10,10 @@ import { readImage } from '../lib/io/images'
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useApp } from '../lib/store'
 import { DEFAULT_TOPIC_FONT, resolveStyle } from '../lib/core/style'
-import { buildScene } from '../lib/scene/scene'
+import { buildScene, makeSizeOf } from '../lib/scene/scene'
 import { getTopic, childrenOf, descendantsOf } from '../lib/core/tree'
 import { NodePropsPatch } from '../lib/core/commands'
-import { embeddedBitmap, PROJECT_THEMES, LAYOUT_DEFAULTS, LayoutKind, NumberingFormat, ImagePlacement, WeightKind } from '../lib/core/types'
+import { embeddedBitmap, PROJECT_THEMES, LAYOUT_DEFAULTS, LayoutKind, isManualLayout, validTopicUrl, NumberingFormat, ImagePlacement, WeightKind } from '../lib/core/types'
 import { NumberInput, SelectField, ToggleField, Segmented, ColorField, SliderField, Field, Row, TextInput, IconBtn, Divider } from './ui-bits'
 import { NODE_ICONS } from '../lib/scene/icons'
 import { cmdBuilders } from '../lib/core/commands'
@@ -190,7 +190,7 @@ function ContentTab({ id }: { id: string }) {
       </Field>
       <Field label="Liên kết (http/https/mailto)">
         <UrlField url={t.url ?? null} onChange={(v) => dispatch({ type: 'setProps', id, before: { url: t.url }, after: { url: v } }, 'Liên kết')} />
-        {t.url && /^(https?:|mailto:)/i.test(t.url) && <a href={t.url} target="_blank" rel="noopener noreferrer" className="mt-1 inline-block text-[11.5px] text-[var(--accent)] underline">Mở liên kết ↗</a>}
+        {validTopicUrl(t.url) && <a href={validTopicUrl(t.url) ?? undefined} target="_blank" rel="noopener noreferrer" className="mt-1 inline-block text-[11.5px] text-[var(--accent)] underline">Mở liên kết ↗</a>}
       </Field>
       <SectionTitle title="Đánh số" />
       <Field label="Đánh số nhánh con">
@@ -221,7 +221,7 @@ function UrlField({ url, onChange }: { url: string | null; onChange: (v: string 
     if (cancelBlur.current || draft === null) return
     setDraft(null)
     const v = draft.trim() || null
-    if (v && !/^(https?:\/\/|mailto:)/i.test(v)) return // không hợp lệ: bỏ draft, giữ giá trị cũ
+    if (v && !validTopicUrl(v)) return // không hợp lệ: bỏ draft, giữ giá trị cũ
     if ((v ?? null) !== (url ?? null)) onChange(v)
   }
   return (
@@ -366,7 +366,7 @@ function TextTab({ ids }: { ids: string[] }) {
       <Field label="Wrap" hint="Khi để trống: node Auto tự nở ngang theo cỡ chữ; node Cố định dùng trọn bề rộng khung. Khi đặt giá trị (80–800): giới hạn chiều ngang dòng chữ trước khi xuống dòng.">
         <Row>
           <ToggleField value={wrap === '—' ? null : wrap} mixed={wrap === '—'} aria-label="Bật tự động xuống dòng" onChange={(v) => setStyle({ wrap: v }, 'Wrap')} />
-          <NumberInput value={typeof wrapWidth === 'number' ? wrapWidth : null} min={80} max={800} unit="world" aria-label="Bề rộng wrap (world) — để trống để tự tính theo kích thước node" disabled={wrap === false} onCommit={(v) => v !== null && setStyle({ wrap_width_world: v }, 'Bề rộng wrap')} />
+          <NumberInput value={typeof wrapWidth === 'number' ? wrapWidth : null} min={80} max={800} unit="world" aria-label="Bề rộng wrap (world) — để trống để tự tính theo kích thước node" disabled={wrap === false} onCommit={(v) => setStyle({ wrap_width_world: v }, 'Bề rộng wrap')} />
         </Row>
       </Field>
       <Field label="Lề trong T/R/B/D (0–64 world)">
@@ -406,9 +406,9 @@ function BoxTab({ ids }: { ids: string[] }) {
   const dispatch = useApp((s) => s.dispatch)
   const first = getTopic(doc, ids[0])
   if (!first) return null
-  const effective = buildScene(doc).byId.get(first.id)?.box
   const st = first.style.box_style ?? {}
   const resolvedBox = resolveStyle(doc, first).box
+  const effective = ids.length === 1 && resolvedBox.sizeMode === 'fixed' ? makeSizeOf(doc)(first) : null
   const all = ids.map((i) => getTopic(doc, i)!).filter(Boolean)
   const resolvedBoxes = all.map(topic => resolveStyle(doc, topic).box)
   const mixedVal = <T,>(vals: T[]): T | '—' => (ids.length > 1 && new Set(vals.map(String)).size > 1 ? '—' as const : vals[0])
@@ -434,7 +434,7 @@ function BoxTab({ ids }: { ids: string[] }) {
       <SectionTitle title="Hình dạng và kích thước" first />
       <Field label="Hình dạng">
         <Segmented value={shape}
-          options={[{ value: 'rect', label: 'Vuông' }, { value: 'rounded', label: 'Bo góc' }, { value: 'pill', label: 'Viên thuốc' }]}
+          options={[{ value: 'rect', label: 'Vuông' }, { value: 'rounded', label: 'Bo góc' }, { value: 'pill', label: 'Viên thuốc' }, { value: 'diamond', label: 'Hình thoi' }]}
           onChange={(v) => setBox({ shape: v }, 'Hình dạng')} />
         {shape === '—' && <span className="text-[11.5px] text-[var(--text2)]" aria-label="Nhiều hình dạng">—</span>}
       </Field>
@@ -455,7 +455,7 @@ function BoxTab({ ids }: { ids: string[] }) {
       </Field>
       <SectionTitle title="Nền và bo góc" />
       <Field label="Bo góc (0–32)">
-        <SliderField value={typeof corner === 'number' ? corner : resolvedBox.cornerRadius} min={0} max={32} onCommit={(v) => setBox({ corner_radius_world: v }, 'Bo góc')} />
+        <SliderField value={typeof corner === 'number' ? corner : resolvedBox.cornerRadius} min={0} max={32} disabled={shape !== 'rounded'} onCommit={(v) => setBox({ corner_radius_world: v }, 'Bo góc')} />
         {corner === '—' && <span className="text-[11.5px] text-[var(--text2)]" aria-label="Nhiều giá trị bo góc">—</span>}
       </Field>
       <Field label="Màu nền">
@@ -565,7 +565,11 @@ function AttachTab({ id }: { id: string }) {
       <Field label="Tệp ảnh">
         <label className="flex h-9 cursor-pointer items-center justify-center rounded-md border border-dashed border-[var(--border)] text-[12px] text-[var(--text2)] hover:border-[var(--accent)] hover:text-[var(--accent)]">
           {img ? 'Thay ảnh khác…' : '+ Chèn ảnh (PNG/JPEG/WebP/GIF ≤20MB)'}
-          <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Chọn tệp ảnh đính kèm" className="hidden" onChange={(e) => e.target.files?.[0] && onFile(e.target.files[0])} />
+          <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-label="Chọn tệp ảnh đính kèm" className="hidden" onChange={(e) => {
+            const file = e.currentTarget.files?.[0]
+            e.currentTarget.value = ''
+            if (file) void onFile(file)
+          }} />
         </label>
       </Field>
       {img && asset && !embeddedBitmap(asset.data_url) && <p className="text-[12px] text-[var(--danger)]">Ảnh đính kèm không hợp lệ.</p>}
@@ -609,7 +613,7 @@ function IconPreview({ id }: { id: string }) {
   const icon = NODE_ICONS.find((i) => i.id === id)
   if (!icon) return null
   return (
-    <svg width="22" height="22" className="mt-1"><path d={icon.path} fill="none" stroke="var(--text)" strokeWidth="2" transform="translate(0,0)" /></svg>
+    <svg width="22" height="22" viewBox="0 0 24 24" className="mt-1"><path d={icon.path} fill="none" stroke="var(--text)" strokeWidth="2" transform="translate(0,0)" /></svg>
   )
 }
 
@@ -619,10 +623,10 @@ function ArrangeTab({ ids }: { ids: string[] }) {
   const dispatch = useApp((s) => s.dispatch)
   return (
     <div>
-      <Field label="Căn chỉnh node (chỉ Free-form)">
+      <Field label="Căn chỉnh node">
         <Row className="flex-wrap">
           {(['left', 'center', 'right'] as const).map((a) => (
-            <button key={a} type="button" disabled={doc.layout.kind !== 'freeform'} aria-label={a === 'left' ? 'Căn trái các node' : a === 'center' ? 'Căn giữa các node' : 'Căn phải các node'} className="rounded border border-[var(--border)] px-2.5 py-1 text-[11.5px] hover:bg-[var(--hover)] disabled:opacity-40" onClick={() => {
+            <button key={a} type="button" disabled={!isManualLayout(doc.layout.kind)} aria-label={a === 'left' ? 'Căn trái các node' : a === 'center' ? 'Căn giữa các node' : 'Căn phải các node'} className="rounded border border-[var(--border)] px-2.5 py-1 text-[11.5px] hover:bg-[var(--hover)] disabled:opacity-40" onClick={() => {
               const scene = buildScene(doc)
               const boxes = ids.flatMap(id => {
                 const box = scene.byId.get(id)?.box
@@ -684,7 +688,7 @@ function CanvasTab() {
       <Field label="Khoảng lưới">
         <NumberInput value={settings.gridSpacing} min={8} max={200} unit="world" onCommit={(v) => v !== null && setSettings({ gridSpacing: v })} />
       </Field>
-      <Field label="Snap vào lưới (Free-form)">
+      <Field label="Snap khi kéo tự do">
         <Row><ToggleField value={snapOn} onChange={setSnap} /></Row>
       </Field>
       <Field label="Mini map">
@@ -695,7 +699,7 @@ function CanvasTab() {
   )
 }
 
-/* ---------------- Layout tab (8 cards) ---------------- */
+/* ---------------- Layout tab ---------------- */
 export const LAYOUTS: { id: LayoutKind; name: string; thumb: string }[] = [
   { id: 'balanced', name: 'Balanced (cân bằng 2 bên)', thumb: 'M8 12h8m0 0c0-3 2-5 5-5m-5 5c0 3 2 5 5 5' },
   { id: 'logic', name: 'Logic (một bên)', thumb: 'M4 12h7m0 0c0-3 2-5 5-5m-5 5c0 3 2 5 5 5m2-8h.01M18 15h.01' },
@@ -705,6 +709,10 @@ export const LAYOUTS: { id: LayoutKind; name: string; thumb: string }[] = [
   { id: 'fishbone', name: 'Fishbone (xương cá)', thumb: 'M3 12h18m-4-6l-4 6m-4-6l-2 6m10 6l-4-6' },
   { id: 'timeline', name: 'Timeline (dòng thời gian)', thumb: 'M3 12h18M6 12v-4m6 4v4m6-4v-4' },
   { id: 'freeform', name: 'Free-form (tự do)', thumb: 'M5 6h6v6H5zM13 13h6v5h-6zM8 18h.01M18 5h.01' },
+  { id: 'flowchart', name: 'Flowchart (lưu đồ)', thumb: 'M9 2h6v4H9zM12 6v3l4 3-4 3-4-3 4-3m0 6v3m-3 0h6v4H9zM16 12h5V4h-6' },
+  { id: 'brace', name: 'Brace Map (dấu ngoặc)', thumb: 'M2 12h5c4 0 0-7 5-7h3m-8 7c4 0 0 7 5 7h3m0-16h6v4h-6zm0 14h6v4h-6z' },
+  { id: 'concept', name: 'Concept Map (khái niệm)', thumb: 'M9 2h6v4H9zm-7 8h6v4H2zm14 0h6v4h-6zM9 18h6v4H9zm-1-6h8M5 10l4-4m6 0 4 4M5 14l4 4m6 0 4-4' },
+  { id: 'matrix', name: 'Matrix Map (ma trận)', thumb: 'M3 4h8v7H3zm10 0h8v7h-8zM3 13h8v7H3zm10 0h8v7h-8z' },
 ]
 function LayoutTab() {
   const doc = useApp((s) => s.doc)!
@@ -724,14 +732,14 @@ function LayoutTab() {
           </button>
         ))}
       </div>
-      {has('direction') && (layout.kind === 'balanced' || layout.kind === 'logic') && (
+      {has('direction') && (layout.kind === 'balanced' || layout.kind === 'logic' || layout.kind === 'brace' || layout.kind === 'fishbone' || layout.kind === 'timeline') && (
         <Field label="Hướng">
           <Segmented value={layout.direction as string}
             options={layout.kind === 'balanced' ? [{ value: 'both', label: 'Hai bên' }, { value: 'left', label: 'Trái' }, { value: 'right', label: 'Phải' }] : [{ value: 'left', label: 'Trái' }, { value: 'right', label: 'Phải' }]}
             onChange={(v) => setLayout({ direction: v as never }, 'Hướng bố cục')} />
         </Field>
       )}
-      {has('direction') && (layout.kind === 'tree' || layout.kind === 'organization') && (
+      {has('direction') && (layout.kind === 'tree' || layout.kind === 'organization' || layout.kind === 'flowchart') && (
         <Field label="Hướng">
           <Segmented value={layout.direction as string} options={[{ value: 'top', label: 'Xuống' }, { value: 'bottom', label: 'Lên' }]} onChange={(v) => setLayout({ direction: v as never }, 'Hướng bố cục')} />
         </Field>
@@ -739,7 +747,7 @@ function LayoutTab() {
       {layout.kind === 'radial' && (
         <>
           <Field label="Chiều quay">
-            <Segmented value={layout.direction as string} options={[{ value: 'cw', label: 'Theo kim đồng hồ' }, { value: 'ccw', label: 'Ngược' }]} onChange={(v) => setLayout({ direction: v as never }, 'Chiều quay')} />
+            <Segmented value={layout.direction === 'ccw' ? 'ccw' : 'cw'} options={[{ value: 'cw', label: 'Theo kim đồng hồ' }, { value: 'ccw', label: 'Ngược' }]} onChange={(v) => setLayout({ direction: v as never }, 'Chiều quay')} />
           </Field>
           <Field label="Góc bắt đầu">
             <NumberInput value={layout.start_angle_deg} min={-180} max={180} unit="°" onCommit={(v) => v !== null && setLayout({ start_angle_deg: v }, 'Góc bắt đầu')} />
@@ -758,15 +766,20 @@ function LayoutTab() {
           <NumberInput value={layout.node_gap} min={4} max={120} onCommit={(v) => v !== null && setLayout({ node_gap: v }, 'Khoảng node')} />
         </Field>
       )}
+      {has('branch_gap') && (
+        <Field label="Khoảng nhánh">
+          <NumberInput value={layout.branch_gap} min={0} max={300} onCommit={v => v !== null && setLayout({ branch_gap: v }, 'Khoảng nhánh')} />
+        </Field>
+      )}
       {has('level_gap') && (
         <Field label="Khoảng cấp">
           <NumberInput value={layout.level_gap} min={30} max={300} onCommit={(v) => v !== null && setLayout({ level_gap: v }, 'Khoảng cấp')} />
         </Field>
       )}
-      {layout.kind === 'freeform' && (
-        <p className="text-[11px] leading-relaxed text-[var(--text2)]">Free-form: kéo node = đổi tọa độ (không đổi cha). Kéo tay nối để chuyển cha; menu chuột phải có “Di chuyển cả nhánh”.</p>
-      )}
-      {has('routing') && (
+      {isManualLayout(layout.kind) && <p className="text-[11px] leading-relaxed text-[var(--text2)]">Kéo node để đổi vị trí. Kéo chấm nối sang node khác để tạo liên kết hoặc đổi cha.</p>}
+      {layout.kind === 'flowchart' && <p className="text-[11px] leading-relaxed text-[var(--text2)]">Dùng hình thoi cho điểm quyết định. Kéo chấm nối để tạo đường có nhãn hoặc đường quay lại bước trước.</p>}
+      {layout.kind === 'matrix' && <p className="text-[11px] leading-relaxed text-[var(--text2)]">Mỗi nhánh chính chiếm một ô. Dùng thứ tự nhánh để đổi ô, từ trái sang phải và từ trên xuống.</p>}
+      {layout.kind !== 'fishbone' && has('routing') && (
         <Field label="Kiểu đường nối">
           <Segmented value={layout.routing} options={[{ value: 'curved', label: 'Cong' }, { value: 'straight', label: 'Thẳng' }, { value: 'elbow', label: 'Gãy' }]} onChange={(v) => setLayout({ routing: v }, 'Kiểu nối')} />
         </Field>
@@ -805,11 +818,40 @@ function CrosslinkTab({ id }: { id: string }) {
   const doc = useApp((s) => s.doc)!
   const dispatch = useApp((s) => s.dispatch)
   const c = doc.crosslinks.find((x) => x.id === id)
+  const draft = useApp(s => s.crosslinkEditor?.linkId === id ? s.crosslinkEditor : null)
+  const compositionSession = useRef<string | undefined>(undefined)
+  useEffect(() => () => {
+    const session = compositionSession.current
+    const state = useApp.getState()
+    const current = state.crosslinkEditor
+    if (session && current?.sessionId === session && current.linkId === id) {
+      state.finishCrosslinkComposition(session, current.text)
+    }
+    compositionSession.current = undefined
+  }, [id])
   if (!c) return <p className="text-[12px] text-[var(--text2)]">Đường nối không còn tồn tại.</p>
   return (
     <div>
       <Field label="Nhãn">
-        <TextInput value={c.label ?? ''} placeholder="Nhãn đường nối…" onChange={(e) => dispatch({ type: 'modifyCrosslink', id, before: { label: c.label ?? null }, after: { label: e.target.value || null } }, 'Nhãn nối')} />
+        <TextInput value={draft?.text ?? c.label ?? ''} placeholder="Nhãn đường nối…" data-crosslink-editor
+          onChange={e => useApp.getState().updateCrosslinkDraft(id, e.currentTarget.value)}
+          onCompositionStart={e => { compositionSession.current = useApp.getState().updateCrosslinkDraft(id, e.currentTarget.value, true) }}
+          onCompositionEnd={e => {
+            const sessionId = compositionSession.current
+            compositionSession.current = undefined
+            if (sessionId) useApp.getState().finishCrosslinkComposition(sessionId, e.currentTarget.value)
+          }}
+          onKeyDown={e => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return
+            if (e.key === 'Escape') { e.stopPropagation(); useApp.getState().cancelCrosslinkEdit(id) }
+            if (e.key === 'Enter') { e.preventDefault(); if (useApp.getState().commitCrosslinkEdit()) e.currentTarget.blur() }
+          }}
+          onBlur={e => {
+            const next = e.relatedTarget
+            if ((next || document.hasFocus()) && !next?.closest('[data-project-transition], [data-crosslink-transition], [role="dialog"]')) {
+              useApp.getState().commitCrosslinkEdit()
+            }
+          }} />
       </Field>
       <Field label="Màu">
         <ColorField value={c.color ?? null} onCommit={(v) => dispatch({ type: 'modifyCrosslink', id, before: { color: c.color ?? null }, after: { color: v ?? undefined } }, 'Màu nối')} />
@@ -843,7 +885,7 @@ function DrawingTab({ id }: { id: string }) {
         <ColorField value={d.color} allowAlpha={false} onCommit={(v) => v && dispatch({ type: 'modifyDrawing', id, before: { color: d.color }, after: { color: v } }, 'Màu nét vẽ')} />
       </Field>
       <Field label="Độ dày (0.5–12)">
-        <NumberInput value={d.width_world} min={0.5} max={12} step={0.5} onCommit={(v) => v !== null && dispatch({ type: 'modifyDrawing', id, before: { width_world: d.width_world }, after: { width_world: v } }, 'Độ dày nét')} />
+        <NumberInput value={d.width_world} min={0.5} max={d.kind === 'highlighter' ? 60 : 12} step={0.5} onCommit={(v) => v !== null && dispatch({ type: 'modifyDrawing', id, before: { width_world: d.width_world }, after: { width_world: v } }, 'Độ dày nét')} />
       </Field>
       <Field label="Độ mờ">
         <SliderField value={Math.round(d.opacity * 100)} min={10} max={100} onCommit={(v) => dispatch({ type: 'modifyDrawing', id, before: { opacity: d.opacity }, after: { opacity: v / 100 } }, 'Độ mờ')} format={(v) => `${v}%`} />

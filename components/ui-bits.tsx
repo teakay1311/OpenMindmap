@@ -255,7 +255,7 @@ export function ColorField({ value, onCommit, disabled, allowAlpha = true, hint,
   if (disabled && open) setOpen(false)
   const palette = ['#13201E', '#334155', '#617571', '#94A3B8', '#C63A32', '#E87930', '#D97706', '#166E4E', '#17635D', '#74D7C5', '#0EA5E9', '#2563EB', '#4F46E5', '#8B5CF6', '#EC4899', '#F4F7F6', '#FFFFFF', 'transparent']
   const apply = (h: string, a = alpha) => {
-    if (h === 'transparent') { onCommit(null); close(); return }
+    if (h === 'transparent') { if (allowAlpha) onCommit('transparent'); close(); return }
     onCommit(allowAlpha && a < 100 ? h.slice(0, 7) + Math.round((a / 100) * 255).toString(16).padStart(2, '0') : h.slice(0, 7))
     close()
   }
@@ -271,7 +271,7 @@ export function ColorField({ value, onCommit, disabled, allowAlpha = true, hint,
         ref={anchor}
         type="button"
         disabled={disabled}
-        onClick={() => { if (!open) { setAlpha(100); updateHex(value ?? '#17635D') }; setOpen(!open) }}
+        onClick={() => { if (!open) { setAlpha(100); updateHex(value === 'transparent' ? '#00000000' : value ?? '#17635D') }; setOpen(!open) }}
         className="relative h-7 w-9 overflow-hidden rounded-md border border-[var(--border)] disabled:opacity-50"
         style={{ background: !mixed && value ? hexToCss(value) : 'repeating-conic-gradient(#cbd5e1 0% 25%, #fff 0% 50%) 50% / 8px 8px' }}
         aria-label={mixed ? `${baseLabel} (nhiều giá trị)` : `Chọn ${baseLabel.toLowerCase()}`}
@@ -283,7 +283,7 @@ export function ColorField({ value, onCommit, disabled, allowAlpha = true, hint,
           <span className="fixed inset-0 z-[100]" onClick={close} />
           <span ref={popover} role="dialog" aria-label={`Chọn ${baseLabel.toLowerCase()}`} className="fixed z-[101] block max-h-[calc(100dvh-16px)] w-56 max-w-[calc(100vw-16px)] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--panel)] p-3 shadow-lg">
             <span className="grid grid-cols-9 gap-1">
-              {palette.map((c) => (
+              {palette.filter(c => allowAlpha || c !== 'transparent').map((c) => (
                 <button key={c} type="button" onClick={() => apply(c)} className="aspect-square w-full min-w-0 rounded border border-[var(--border)]" style={{ background: c === 'transparent' ? 'repeating-conic-gradient(#cbd5e1 0% 25%, #fff 0% 50%) 50% / 6px 6px' : c }} aria-label={c === 'transparent' ? 'Trong suốt' : `Màu ${c}`} />
               ))}
             </span>
@@ -315,9 +315,10 @@ export function hexToCss(hex: string): string {
   return hex
 }
 
-export function IconBtn({ children, onClick, title, active, disabled, danger, className = '', buttonRef, 'aria-expanded': ariaExpanded, 'aria-haspopup': ariaHaspopup, 'aria-label': ariaLabel }: {
+export function IconBtn({ children, onClick, onMouseDown, title, active, disabled, danger, className = '', buttonRef, 'aria-expanded': ariaExpanded, 'aria-haspopup': ariaHaspopup, 'aria-label': ariaLabel }: {
   children: React.ReactNode
   onClick?: (e: React.MouseEvent) => void
+  onMouseDown?: React.MouseEventHandler<HTMLButtonElement>
   title?: string
   active?: boolean
   disabled?: boolean
@@ -333,6 +334,7 @@ export function IconBtn({ children, onClick, title, active, disabled, danger, cl
       ref={buttonRef}
       type="button"
       onClick={onClick}
+      onMouseDown={onMouseDown}
       disabled={disabled}
       title={disabled ? 'Không khả dụng' : title}
       aria-label={ariaLabel ?? (typeof title === 'string' ? title.replace(/\s*\(.*\)$/, '') : undefined)}

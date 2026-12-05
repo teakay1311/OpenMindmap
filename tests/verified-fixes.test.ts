@@ -1,9 +1,9 @@
 import { describe, test, expect, beforeEach } from 'bun:test'
-import { captureProjectRenameTarget, useApp as app } from '../lib/store'
-import { newProjectDoc, newTopic, parseProjectJSON } from '../lib/core/types'
-import { collectRecoveryCandidates, defaultSettings, loadProject, STORAGE_KEYS as K, simpleHash, metaFromDoc, recentProjects, pushTrash, trashList } from '../lib/storage/projects'
+import { captureProjectRenameTarget, commitAndFlushNativeClose, hasUnsaved, inspectNativeCloseState, isExportSnapshotCurrent, useApp as app } from '../lib/store'
+import { LIMITS, newProjectDoc, newTopic, parseProjectJSON } from '../lib/core/types'
+import { collectRecoveryCandidates, generationAuxiliaryKey, defaultSettings, loadProject, loadRegistry, loadSettings, STORAGE_KEYS as K, simpleHash, metaFromDoc, recentProjects, pushTrash, trashList } from '../lib/storage/projects'
 import { assertImportSize, buildImportPreview, detectFormat } from '../lib/io/importers'
-import { persistProject, withStorageWrite } from '../lib/storage/persistence'
+import { commitNativeOpen, inspectNativeImportId, persistProject, withStorageWrite } from '../lib/storage/persistence'
 import { copyBranch, pasteBranch } from '../lib/core/clipboard'
 
 const memory = new Map<string, string>()
@@ -38,7 +38,7 @@ async function seed() {
   const raw = JSON.stringify(doc)
   memory.set(K.project(doc.project_id), raw)
   memory.set(K.registry, JSON.stringify([]))
-  app.setState({ doc, generation: old.generation + 1, persistedRaw: raw, savedHash: simpleHash(raw), saveStatus: 'clean', saveError: null, settings: { ...defaultSettings(), autosaveEnabled: false }, registry: [], past: [], future: [], editor: null, selection: [], transitionBusy: false, leavePrompt: null, confirm: null, toasts: [], _autosaveTimer: null, _journalTimer: null })
+  app.setState({ doc, generation: old.generation + 1, persistedRaw: raw, savedHash: simpleHash(raw), saveStatus: 'clean', saveError: null, settings: { ...defaultSettings(), autosaveEnabled: false }, registry: [], past: [], future: [], editor: null, crosslinkEditor: null, selection: [], transitionBusy: false, leavePrompt: null, confirm: null, toasts: [], _autosaveTimer: null, _journalTimer: null })
   return doc
 }
 beforeEach(seed)
@@ -381,12 +381,12 @@ test('permanent removal cannot be raced by a stale restore or queued project aux
 
   const originalRemove = localStorage.removeItem
   localStorage.removeItem = key => {
-    if (key === K.session(id)) throw new Error('TEST_SESSION_REMOVE')
     originalRemove(key)
+    if (key === K.session(id)) throw new Error('TEST_SESSION_ACK_LOST')
   }
   try {
     expect(await app.getState().purgeTrash(item)).toBe(false)
-    expect(trashList()[0]).toEqual(item)
+    expect(trashList()[0]).toMatchObject({ ...item, purgeProof: { session: expect.stringMatching(/^[0-9a-f]{64}$/) } })
   } finally { localStorage.removeItem = originalRemove }
 
   const purge = app.getState().purgeTrash(item)
@@ -835,6 +835,7 @@ describe('audit fixes 2026-11-11', () => {
     expect(scene.nodes.map(n => n.id).sort()).toEqual([d.central_topic_id, 'A', 'B', 'A1'].sort())
     expect(scene.drawings.map(({ obj }) => obj.id)).toEqual(['near'])
     expect(JSON.parse(exportJSON(d, opts)).drawings).toEqual([d.drawings[0]])
+    expect(JSON.parse(exportJSON(d, { ...opts, includeDrawings: false })).drawings).toEqual([d.drawings[0]])
     expect(JSON.parse(exportJSON(d, { ...opts, excludedDrawingIds: ['near'] })).drawings).toEqual([])
     expect(JSON.parse(exportJSON(d, exportOpts()))).toEqual(d)
     expect(analyzeExport(d, exportOpts()).scene.byId.has('floating')).toBe(true)
@@ -966,7 +967,10 @@ test('a published trash restore can be retired without changing the edited live 
   finally { localStorage.setItem = write }
   const current = loadProject(id)!
   current.topics[1].text = 'Edited after publication'
-  expect((await persistProject(current, memory.get(K.project(id))!)).kind).toBe('saved')
+  current.document_revision++
+  // A pre-upgrade save already published the edited revision and left the marker.
+  memory.set(K.project(id), JSON.stringify(current))
+  memory.set(K.registry, JSON.stringify([metaFromDoc(current, loadRegistry()[0])]))
   const raw = memory.get(K.project(id))
   const registry = memory.get(K.registry)
   expect(await app.getState().restoreTrash(snapshot)).toBe(true)
@@ -1133,11 +1137,13 @@ test('trash capacity retains pending restores and verifies every retained marker
   for (let i = 0; i < 48; i++) pushTrash(newProjectDoc('Deleted project ' + i))
 
   const previous = memory.get(K.trash)!
+  let mismatchedReadBack: string | undefined
   const write = localStorage.setItem
   localStorage.setItem = (key, value) => {
     const entries = key === K.trash ? JSON.parse(value) as typeof reserved[] : []
     if (entries[0]?.id === source.project_id) {
-      write(key, JSON.stringify(entries.filter(entry => entry.id !== pending.id)))
+      mismatchedReadBack = JSON.stringify(entries.filter(entry => entry.id !== pending.id))
+      write(key, mismatchedReadBack)
     } else {
       write(key, value)
     }
@@ -1146,8 +1152,10 @@ test('trash capacity retains pending restores and verifies every retained marker
   try { expect(await app.getState().confirm?.onOk()).toBe(false) }
   finally { localStorage.setItem = write }
   expect(memory.get(K.project(source.project_id))).toBe(originalRaw)
-  expect(memory.get(K.trash)).toBe(previous)
+  expect(memory.get(K.trash)).toBe(mismatchedReadBack)
 
+  // Restore the QA fixture to exercise a retry from the last known consistent snapshot.
+  memory.set(K.trash, previous)
   expect(await app.getState().confirm?.onOk()).toBe(true)
   const result = trashList()
   expect(result).toHaveLength(50)
@@ -1342,4 +1350,1002 @@ test('sidebar rename revalidates its epoch before choosing either the store or t
   app.setState({ doc: initial.doc, persistedRaw: initial.persistedRaw, generation: initial.generation + 10 })
   expect(await app.getState().renameStoredProject(id, 'New stored title', current)).toBe(true)
   expect(loadProject(id)?.name).toBe('New stored title')
+})
+
+test('R1 trash eviction keeps the source and auxiliary keys until the new list is verified', () => {
+  const oldest = newProjectDoc('Oldest')
+  pushTrash(oldest)
+  for (let i = 1; i < 50; i++) pushTrash(newProjectDoc('Older ' + i))
+  const keys = [K.backup(oldest.project_id), K.journal(oldest.project_id), K.session(oldest.project_id)]
+  const linked = [
+    JSON.stringify([{ rev: oldest.document_revision, json: JSON.stringify(oldest) }]),
+    JSON.stringify({ journal_schema_version: 1, project_id: oldest.project_id, node_id: oldest.central_topic_id,
+      field: 'title', base_document_revision: oldest.document_revision, base_field_value: oldest.topics[0].text,
+      draft_text: 'Uncommitted', timestamp: oldest.updated_at }),
+    JSON.stringify({ camera: { x: 2, y: 3, zoom: 1 } }),
+  ]
+  keys.forEach((key, index) => memory.set(key, linked[index]))
+  const oldTrash = memory.get(K.trash)
+  const source = app.getState().doc!
+  const raw = memory.get(K.project(source.project_id))
+  failKey = K.trash
+  expect(() => pushTrash(source)).toThrow('TEST_QUOTA')
+  expect(memory.get(K.trash)).toBe(oldTrash)
+  expect(memory.get(K.project(source.project_id))).toBe(raw)
+  expect(keys.map(key => memory.get(key))).toEqual(linked)
+  failKey = ''
+  pushTrash(source)
+  expect(trashList()).toHaveLength(50)
+  expect(keys.every(key => !memory.has(key))).toBe(true)
+})
+
+test('R1 a mismatched trash read-back retains another deletion’s restore marker', () => {
+  const source = app.getState().doc!
+  const other = pushTrash(newProjectDoc('Independent deletion'))
+  const marker = { ...other, restoreId: other.id, restoreEpoch: 'independent-restore' }
+  const raw = memory.get(K.project(source.project_id))
+  const write = localStorage.setItem
+  localStorage.setItem = (key, value) => {
+    const entries = JSON.parse(value)
+    write(key, JSON.stringify([entries[0], marker]))
+  }
+  try { expect(() => pushTrash(source)).toThrow('Không xác thực được') }
+  finally { localStorage.setItem = write }
+  expect(trashList().find(item => item.id === other.id)).toEqual(marker)
+  expect(memory.get(K.project(source.project_id))).toBe(raw)
+})
+
+test('R6 corrupt trash cannot remove its backups and does not block a valid sibling', async () => {
+  const invalid = pushTrash(newProjectDoc('Corrupt trash'))
+  const valid = pushTrash(newProjectDoc('Valid trash'))
+  memory.set(K.trash, JSON.stringify([valid, { ...invalid, doc: { ...invalid.doc, topics: [null] } }]))
+  for (const key of [K.backup(invalid.id), K.journal(invalid.id), K.session(invalid.id)]) memory.set(key, 'preserved')
+  const before = Object.fromEntries(memory)
+  expect(await app.getState().restoreTrash(trashList()[1])).toBe(false)
+  expect(await app.getState().purgeTrash(trashList()[1])).toBe(false)
+  expect(Object.fromEntries(memory)).toEqual(before)
+  expect(await app.getState().purgeTrash(valid)).toBe(true)
+  expect(trashList()).toHaveLength(1)
+  expect(memory.get(K.backup(invalid.id))).toBe('preserved')
+})
+
+test('R4 shared undo and export commands apply the pending label before reading the document', () => {
+  const doc = app.getState().doc!
+  const link = { id: 'link', source: doc.central_topic_id, target: 'child', label: 'Old', waypoints: [{ x: 100, y: 120 }] }
+  expect(app.getState().dispatch({ type: 'addCrosslink', crosslink: link }, 'Add link')).toBe(true)
+  app.getState().updateCrosslinkDraft(link.id, 'New')
+  app.getState().undo()
+  expect(app.getState().doc!.crosslinks[0]).toEqual(link)
+  app.getState().redo()
+  expect(app.getState().doc!.crosslinks[0]).toEqual({ ...link, label: 'New' })
+  app.getState().updateCrosslinkDraft(link.id, 'Exported')
+  app.getState().openExport()
+  expect(app.getState().exportOpen?.open).toBe(true)
+  expect(parseProjectJSON(exportJSON(app.getState().doc!, { scope: 'entire' } as Parameters<typeof exportJSON>[1])).doc.crosslinks[0])
+    .toEqual({ ...link, label: 'Exported' })
+  app.getState().closeExport()
+})
+
+test('R4 a late composition can finish after a cancelled or rejected web transition', async () => {
+  const doc = app.getState().doc!
+  doc.crosslinks.push({ id: 'link', source: doc.central_topic_id, target: 'child', label: 'Old' })
+  const raw = JSON.stringify(doc)
+  memory.set(K.project(doc.project_id), raw)
+  app.setState({ persistedRaw: raw })
+  const session = app.getState().updateCrosslinkDraft('link', 'Typing', true)!
+  const rejected = app.getState().createProject('Other')
+  await app.getState().chooseLeave('save')
+  expect(await rejected).toBe(false)
+  expect(app.getState().crosslinkEditor?.composing).toBe(true)
+  expect(memory.get(K.project(doc.project_id))).toBe(raw)
+  const cancelled = app.getState().createProject('Other')
+  app.getState().finishCrosslinkComposition('other-session', 'Stale')
+  expect(app.getState().crosslinkEditor?.text).toBe('Typing')
+  app.getState().finishCrosslinkComposition(session, 'Đã nhập')
+  await app.getState().chooseLeave('cancel')
+  expect(await cancelled).toBe(false)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(loadProject(doc.project_id)?.crosslinks[0].label).toBe('Đã nhập')
+  expect(app.getState().past).toHaveLength(1)
+})
+
+test('R2 mutation and persistence share the depth boundary and legacy deep projects reopen', async () => {
+  const doc = app.getState().doc!
+  let parent = 'child'
+  for (let depth = 2; depth < LIMITS.depth - 1; depth++) {
+    const id = 'deep-' + depth
+    doc.topics.push(newTopic({ id, text: id, parent_id: parent }))
+    parent = id
+  }
+  let raw = JSON.stringify(doc)
+  memory.set(K.project(doc.project_id), raw)
+  app.setState({ persistedRaw: raw })
+  const atLimit = app.getState().addNode(parent, 'At the limit')
+  expect(atLimit).not.toBeNull()
+  const past = app.getState().past.length
+  expect(app.getState().addNode(atLimit!, 'Past the limit')).toBeNull()
+  expect(app.getState().past.length).toBe(past)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  const legacy = structuredClone(app.getState().doc!)
+  legacy.topics.push(newTopic({ id: 'legacy-deep', text: 'Legacy deep', parent_id: atLimit! }))
+  raw = JSON.stringify(legacy)
+  memory.set(K.project(doc.project_id), raw)
+  app.setState({ doc: null, saveStatus: 'none' })
+  expect(await app.getState().openProject(doc.project_id)).toBe(true)
+  expect(memory.get(K.project(doc.project_id))).toBe(raw)
+  expect(() => parseProjectJSON(raw)).toThrow('độ sâu')
+  expect(app.getState().addNode('legacy-deep', 'Deepens the legacy branch')).toBeNull()
+  expect(edit('Legacy edit')).toBe(true)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(loadProject(doc.project_id)?.topics.at(-1)?.id).toBe('legacy-deep')
+  expect(app.getState().dispatch({ type: 'reparent', items: [{ id: 'legacy-deep', oldParentId: atLimit!, oldOrder: 0,
+    newParentId: doc.central_topic_id, newOrder: 1 }] }, 'Shorten legacy branch')).toBe(true)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  app.getState().undo()
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(loadProject(doc.project_id)?.topics.find(topic => topic.id === 'legacy-deep')?.parent_id).toBe(atLimit!)
+  memory.set(K.project(doc.project_id), '{broken')
+  expect(collectRecoveryCandidates().find(candidate => candidate.kind === 'backup')?.doc.topics.at(-1)?.id).toBe('legacy-deep')
+})
+
+test('R3 healthy projects and Recovery survive a bad registry row, and unrelated writes preserve it', async () => {
+  const doc = app.getState().doc!
+  const other = newProjectDoc('Other')
+  const damaged = { ...metaFromDoc(other), nodeCount: 'broken' }
+  memory.set(K.project(other.project_id), JSON.stringify(other))
+  memory.set(K.registry, JSON.stringify([damaged, metaFromDoc(doc)]))
+  memory.set(K.journal(doc.project_id), JSON.stringify({ journal_schema_version: 1, project_id: doc.project_id, node_id: 'child',
+    field: 'title', base_document_revision: 1, draft_text: 'Recovered', timestamp: new Date().toISOString() }))
+  app.setState({ doc: null, saveStatus: 'none' })
+  expect(loadRegistry().map(meta => meta.name)).toEqual(['Other', 'Fixture'])
+  expect(collectRecoveryCandidates().map(candidate => candidate.projectId)).toEqual([doc.project_id])
+  expect(await app.getState().openProject(doc.project_id)).toBe(true)
+  expect(edit('Healthy change')).toBe(true)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(JSON.parse(memory.get(K.registry)!).find((row: { id: string }) => row.id === other.project_id)).toEqual(damaged)
+  memory.set(K.registry, '{malformed')
+  expect(collectRecoveryCandidates().map(candidate => candidate.projectId)).toEqual([doc.project_id])
+  const raw = memory.get(K.project(doc.project_id))
+  expect(edit('Blocked write')).toBe(true)
+  expect((await app.getState().saveNow()).kind).toBe('error')
+  expect(memory.get(K.project(doc.project_id))).toBe(raw)
+  expect(memory.get(K.registry)).toBe('{malformed')
+})
+
+test('R3 a well-typed registry row with a mismatched creation date is isolated from the display', async () => {
+  const healthy = app.getState().doc!
+  const other = newProjectDoc('Other identity')
+  const mismatched = { ...metaFromDoc(other), createdAt: '2000-01-01T00:00:00.000Z' }
+  const raw = JSON.stringify(other)
+  memory.set(K.project(other.project_id), raw)
+  memory.set(K.registry, JSON.stringify([mismatched, metaFromDoc(healthy)]))
+  const unreadable: (string | undefined)[] = []
+  expect(loadRegistry(id => unreadable.push(id), true).map(meta => meta.id)).toEqual([healthy.project_id])
+  expect(unreadable).toEqual([other.project_id])
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  expect(await app.getState().openProject(healthy.project_id)).toBe(true)
+  expect(edit('Still writable')).toBe(true)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(app.getState().registry.map(meta => meta.id)).toEqual([healthy.project_id])
+  expect(loadRegistry().find(meta => meta.id === other.project_id)).toEqual(mismatched)
+  expect(memory.get(K.project(other.project_id))).toBe(raw)
+})
+
+test('R4 save retries and an earlier autosave keep the crosslink draft and a single undo entry', async () => {
+  const doc = app.getState().doc!
+  doc.crosslinks.push({ id: 'link', source: doc.central_topic_id, target: 'child', label: 'Old' })
+  const raw = JSON.stringify(doc)
+  memory.set(K.project(doc.project_id), raw)
+  app.setState({ persistedRaw: raw })
+  let release!: () => void
+  const lock = withStorageWrite(() => new Promise<void>(resolve => { release = resolve }))
+  await Promise.resolve()
+  await Promise.resolve()
+  const autosave = app.getState().saveNow(true)
+  app.getState().updateCrosslinkDraft('link', 'Uncommitted')
+  expect(hasUnsaved(app.getState())).toBe(true)
+  release()
+  await lock
+  expect(await autosave).toMatchObject({ kind: 'saved', stillDirty: true })
+  expect(app.getState().crosslinkEditor?.text).toBe('Uncommitted')
+  expect(loadProject(doc.project_id)?.crosslinks[0].label).toBe('Old')
+  const switching = app.getState().createProject('Other')
+  expect(app.getState().commitCrosslinkEdit()).toBe(false)
+  await app.getState().chooseLeave('cancel')
+  expect(await switching).toBe(false)
+  expect(app.getState().crosslinkEditor?.text).toBe('Uncommitted')
+  failKey = K.project(doc.project_id)
+  expect((await app.getState().saveNow()).kind).toBe('error')
+  expect(app.getState().doc?.crosslinks[0].label).toBe('Uncommitted')
+  expect(app.getState().past).toHaveLength(1)
+  failKey = ''
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(loadProject(doc.project_id)?.crosslinks[0].label).toBe('Uncommitted')
+  expect(app.getState().past).toHaveLength(1)
+  app.getState().undo()
+  expect(app.getState().doc?.crosslinks[0].label).toBe('Old')
+  app.getState().redo()
+  expect(app.getState().doc?.crosslinks[0].label).toBe('Uncommitted')
+})
+
+test('legacy restore marker is retired before the first edited save and survives failed cleanup', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  const raw = JSON.stringify(doc)
+  const item = { ...pushTrash(doc), restoreId: id }
+  memory.set(K.trash, JSON.stringify([item]))
+  memory.set(K.registry, JSON.stringify([{ ...metaFromDoc(doc), storageEpoch: undefined }]))
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  expect(await app.getState().openProject(id)).toBe(true)
+  expect(edit('First edit')).toBe(true)
+  failKey = K.trash
+  expect((await app.getState().saveNow()).kind).toBe('error')
+  expect(memory.get(K.project(id))).toBe(raw)
+  expect(trashList()).toEqual([item])
+  expect(app.getState().doc?.topics[1].text).toBe('First edit')
+  failKey = K.project(id)
+  expect((await app.getState().saveNow()).kind).toBe('error')
+  expect(memory.get(K.project(id))).toBe(raw)
+  expect(trashList()).toEqual([])
+  failKey = K.registry
+  expect((await app.getState().saveNow()).kind).toBe('error')
+  expect(loadProject(id)?.topics[1].text).toBe('First edit')
+  failKey = ''
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(edit('Second edit')).toBe(true)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(await app.getState().closeProject()).toBe(true)
+  expect(await app.getState().openProject(id)).toBe(true)
+  expect(app.getState().doc?.topics[1].text).toBe('Second edit')
+})
+
+test('purge preserves a different generation and rejects unverified auxiliaries without writing', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  memory.delete(K.project(id))
+  const item = pushTrash(doc, [], 'source-epoch')
+  const foreign = { ...doc, created_at: '2000-01-01T00:00:00.000Z' }
+  memory.set(K.registry, JSON.stringify([{ ...metaFromDoc(foreign), storageEpoch: 'other-epoch' }]))
+  memory.set(K.backup(id), JSON.stringify([{ rev: foreign.document_revision, json: JSON.stringify(foreign) }]))
+  memory.set(K.journal(id), 'foreign journal')
+  memory.set(K.session(id), JSON.stringify({ camera: { x: 0, y: 0, zoom: 1 }, storageEpoch: 'other-epoch' }))
+  const before = [...memory.entries()]
+  expect(await app.getState().purgeTrash(item)).toBe(false)
+  expect([...memory.entries()]).toEqual(before)
+  memory.set(K.registry, '[]')
+  const backupMismatch = [...memory.entries()]
+  expect(await app.getState().purgeTrash(item)).toBe(false)
+  expect([...memory.entries()]).toEqual(backupMismatch)
+})
+
+test.each(['dangling link', 'missing asset'])('invalid trash references block restore, purge and eviction: %s', async scenario => {
+  const doc = app.getState().doc!
+  memory.delete(K.project(doc.project_id))
+  const item = pushTrash(doc)
+  const invalid = structuredClone(item)
+  if (scenario === 'dangling link') invalid.doc.crosslinks.push({ id: 'bad', source: doc.central_topic_id, target: 'missing' })
+  else invalid.doc.topics[1].image = { asset_id: 'missing', fit: 'cover', placement: 'right', width_fraction: 0.3 }
+  memory.set(K.trash, JSON.stringify([invalid]))
+  const backup = JSON.stringify([{ rev: doc.document_revision, json: JSON.stringify(doc) }])
+  memory.set(K.backup(doc.project_id), backup)
+  expect(await app.getState().restoreTrash(invalid)).toBe(false)
+  expect(await app.getState().purgeTrash(invalid)).toBe(false)
+  for (let i = 0; i < 50; i++) pushTrash(newProjectDoc('Capacity control ' + i))
+  expect(trashList()).toContainEqual(invalid)
+  expect(memory.get(K.backup(doc.project_id))).toBe(backup)
+})
+
+test('a conflict export freezes a verified label without changing working data or history', () => {
+  const doc = app.getState().doc!
+  doc.crosslinks.push({ id: 'link', source: doc.central_topic_id, target: 'child', label: 'Old', waypoints: [{ x: 100, y: 120 }] })
+  app.getState().updateCrosslinkDraft('link', 'Edited')
+  app.setState({ saveStatus: 'conflict' })
+  const before = app.getState()
+  const bytes = [...memory.entries()]
+  app.getState().openExport()
+  const first = app.getState().exportOpen!
+  expect(first.snapshot.crosslinks[0]).toEqual({ ...doc.crosslinks[0], label: 'Edited' })
+  expect(isExportSnapshotCurrent(app.getState(), first)).toBe(true)
+  expect(app.getState().doc).toBe(before.doc)
+  expect(app.getState().crosslinkEditor).toBe(before.crosslinkEditor)
+  expect(app.getState().past).toBe(before.past)
+  expect([...memory.entries()]).toEqual(bytes)
+  const composing = app.getState().updateCrosslinkDraft('link', 'Đang gõ', true)!
+  expect(isExportSnapshotCurrent(app.getState(), first)).toBe(false)
+  app.getState().openExport()
+  const second = app.getState().exportOpen!
+  expect(second.pendingLabel).toBe(true)
+  expect(second.snapshot.crosslinks[0].label).toBe('Old')
+  app.getState().finishCrosslinkComposition(composing, 'Đã gõ')
+  expect(isExportSnapshotCurrent(app.getState(), second)).toBe(false)
+  app.getState().closeExport()
+})
+
+test('purge retry confirms an absent pending key but stops if it reappears with any bytes', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  const earlier = { ...doc, document_revision: doc.document_revision - 1 }
+  memory.delete(K.project(id))
+  const item = pushTrash(doc)
+  const backup = JSON.stringify([{ rev: earlier.document_revision, json: JSON.stringify(earlier) }])
+  const session = JSON.stringify({ camera: { x: 2, y: 3, zoom: 1 } })
+  const settings = JSON.stringify({ ...defaultSettings(), lastProjectId: id, sessionByProject: { [id]: {}, other: {} } })
+  memory.set(K.backup(id), backup)
+  memory.set(K.session(id), session)
+  memory.set(K.settings, settings)
+  memory.set(K.journal(id), JSON.stringify({ journal_schema_version: 1, project_id: id,
+    node_id: doc.central_topic_id, field: 'title', base_document_revision: earlier.document_revision,
+    draft_text: 'Legacy draft', timestamp: doc.updated_at }))
+  const remove = localStorage.removeItem
+  localStorage.removeItem = key => {
+    remove(key)
+    if (key === K.session(id)) throw new Error('TEST_SESSION_ACK_LOST')
+  }
+  try { expect(await app.getState().purgeTrash(item)).toBe(false) }
+  finally { localStorage.removeItem = remove }
+  expect(memory.has(K.journal(id))).toBe(false)
+  expect(memory.get(K.backup(id))).toBe(backup)
+  expect(memory.has(K.session(id))).toBe(false)
+  expect(memory.get(K.settings)).toBe(settings)
+  expect(trashList()[0]).toMatchObject({ id, deletionId: item.deletionId, doc, purgeProof: { journal: null, session: expect.stringMatching(/^[0-9a-f]{64}$/) } })
+  memory.set(K.session(id), JSON.stringify({ camera: { x: 8, y: 3, zoom: 1 } }))
+  const changed = [...memory.entries()]
+  expect(await app.getState().purgeTrash(item)).toBe(false)
+  expect([...memory.entries()]).toEqual(changed)
+  for (let i = 0; i < 50; i++) pushTrash(newProjectDoc('Different deletion ' + i))
+  expect(trashList()).toHaveLength(50)
+  expect(trashList().some(entry => entry.id === id)).toBe(true)
+  expect(memory.get(K.session(id))).toBe(JSON.stringify({ camera: { x: 8, y: 3, zoom: 1 } }))
+  memory.set(K.session(id), session)
+  expect(await app.getState().purgeTrash(item)).toBe(false)
+  expect(memory.get(K.session(id))).toBe(session)
+  expect(trashList().some(entry => entry.id === id)).toBe(true)
+  memory.delete(K.session(id))
+  expect(await app.getState().purgeTrash(item)).toBe(true)
+  expect(memory.has(K.backup(id))).toBe(false)
+  expect(memory.has(K.session(id))).toBe(false)
+  expect(JSON.parse(memory.get(K.settings)!)).toMatchObject({ lastProjectId: null, sessionByProject: { other: {} } })
+  expect(trashList()).toHaveLength(49)
+})
+
+test('option A keeps the newer backup produced by a failed save', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  expect(edit('Only in failed save')).toBe(true)
+  failKey = K.project(id)
+  expect((await app.getState().saveNow()).kind).toBe('error')
+  const backup = memory.get(K.backup(id))
+  expect(JSON.parse(backup!)[0].rev).toBeGreaterThan(doc.document_revision)
+  failKey = ''
+  app.getState().deleteProject(id)
+  const deleted = app.getState().confirm!.onOk()
+  await app.getState().chooseLeave('discard')
+  expect(await deleted).toBe(true)
+  expect(await app.getState().purgeTrash(trashList()[0])).toBe(true)
+  expect(memory.get(K.backup(id))).toBe(backup)
+  expect(memory.has(K.project(id))).toBe(false)
+  expect(trashList()).toEqual([])
+})
+
+test('option A handles malformed settings manually and at capacity without rewriting them', async () => {
+  const oldest = pushTrash(newProjectDoc('Manual purge'))
+  for (let i = 0; i < 49; i++) pushTrash(newProjectDoc('Older ' + i))
+  const broken = '{"truncated":'
+  memory.set(K.settings, broken)
+  expect(await app.getState().purgeTrash(oldest)).toBe(true)
+  pushTrash(newProjectDoc('Fill capacity'))
+  const candidate = trashList().at(-1)!
+  pushTrash(newProjectDoc('Overflow'))
+  expect(trashList()).toHaveLength(50)
+  expect(trashList().some(entry => entry.id === candidate.id)).toBe(false)
+  expect(memory.get(K.settings)).toBe(broken)
+})
+
+test('option A retains a legacy canvas session and never attaches it to a reused ID', async () => {
+  const original = app.getState().doc!
+  const id = original.project_id
+  const legacy = '{"camera":{"x":75,"y":91,"zoom":1.5}}'
+  memory.set(K.registry, JSON.stringify([metaFromDoc(original)]))
+  memory.set(K.session(id), legacy)
+  app.setState({ doc: null, cameraReady: false, persistedRaw: null })
+  expect(await app.getState().openProject(id)).toBe(true)
+  expect(app.getState().camera).toEqual({ x: 75, y: 91, zoom: 1.5 })
+  memory.delete(K.project(id))
+  memory.set(K.registry, '[]')
+  const item = pushTrash(original)
+  expect(await app.getState().purgeTrash(item)).toBe(true)
+  expect(memory.get(K.session(id))).toBe(legacy)
+  const replacement = { ...newProjectDoc('Reused ID'), project_id: id, created_at: '2020-01-01T00:00:00.000Z' }
+  expect((await persistProject(replacement, null)).kind).toBe('saved')
+  app.setState({ doc: null, cameraReady: false, persistedRaw: null })
+  expect(await app.getState().openProject(id)).toBe(true)
+  expect(app.getState().camera).not.toEqual({ x: 75, y: 91, zoom: 1.5 })
+  expect(memory.get(K.session(id))).toBe(legacy)
+})
+
+test('H2 and H9 repair projections from verified data and bound settings without rewriting reads', async () => {
+  const doc = app.getState().doc!
+  const incomplete = JSON.stringify([{ id: doc.project_id }, { id: 'missing-project' }])
+  memory.set(K.registry, incomplete)
+  const read = loadRegistry()
+  expect(read).toHaveLength(1)
+  expect(read[0]).toMatchObject({ name: doc.name, nodeCount: doc.topics.length, createdAt: doc.created_at })
+  expect(memory.get(K.registry)).toBe(incomplete)
+  memory.set(K.settings, JSON.stringify({ gridSpacing: 0, backupCount: 0, autosaveIntervalMs: -1, eraserRadius: 200, snapToGrid: true }))
+  expect(loadSettings()).toMatchObject({ gridSpacing: 24, backupCount: 0, autosaveIntervalMs: 800, eraserRadius: 12, snapToGrid: true })
+  expect(await app.getState().setSettings({ gridSpacing: 200 })).toBe(true)
+  expect(loadSettings().gridSpacing).toBe(200)
+})
+
+test('H3 closing a project does not remove another editor session’s draft', async () => {
+  const doc = app.getState().doc!
+  const journalKey = K.journal(doc.project_id)
+  const foreign = JSON.stringify({ journal_schema_version: 1, project_id: doc.project_id, node_id: 'child',
+    editor_session_id: 'other-tab', field: 'title', base_document_revision: doc.document_revision,
+    base_field_value: 'Child', draft_text: 'Other tab draft', timestamp: doc.updated_at })
+  memory.set(journalKey, foreign)
+  expect(await app.getState().closeProject()).toBe(true)
+  expect(memory.get(journalKey)).toBe(foreign)
+})
+
+test('H4 committing a normalized unchanged title waits for its own journal before closing', async () => {
+  const doc = app.getState().doc!
+  const journalKey = K.journal(doc.project_id)
+  const meta = metaFromDoc(doc)
+  memory.set(K.registry, JSON.stringify([meta]))
+  app.setState({ registry: [meta] })
+  app.getState().startEdit('child', 'title')
+  app.getState().updateDraft('\nChild\n')
+  const editor = app.getState().editor!
+  memory.set(journalKey, JSON.stringify({ journal_schema_version: 1, project_id: doc.project_id, node_id: 'child',
+    editor_session_id: editor.sessionId, field: 'title', base_document_revision: doc.document_revision,
+    base_field_value: 'Child', draft_text: editor.draft, timestamp: doc.updated_at }))
+  expect(inspectNativeCloseState('unchanged-title').decision).toBe('confirm-dirty')
+  expect(await commitAndFlushNativeClose('unchanged-title')).toMatchObject({ ok: true })
+  expect(memory.has(journalKey)).toBe(false)
+  expect(loadProject(doc.project_id)?.document_revision).toBe(doc.document_revision)
+})
+
+test('H5 adding a child during crosslink composition leaves the editor and selection in place', () => {
+  const state = app.getState()
+  const doc = state.doc!
+  doc.crosslinks.push({ id: 'ime', source: doc.central_topic_id, target: 'child' })
+  app.setState({ selection: ['crosslink:ime'] })
+  const session = state.updateCrosslinkDraft('ime', 'đang nhập', true)!
+  state.addChildToSelection()
+  state.addSiblingToSelection()
+  expect(app.getState().doc).toBe(doc)
+  expect(app.getState().selection).toEqual(['crosslink:ime'])
+  expect(app.getState().crosslinkEditor).toMatchObject({ sessionId: session, composing: true })
+  state.finishCrosslinkComposition(session, 'đã nhập')
+  expect(state.commitCrosslinkEdit()).toBe(true)
+  expect(app.getState().doc?.crosslinks[0].label).toBe('đã nhập')
+})
+
+test('M1 a failed composite changes nothing and successful nested commands advance one revision', async () => {
+  const { applyCommand } = await import('../lib/core/commands')
+  const doc = app.getState().doc!
+  const before = structuredClone(doc)
+  const change = { type: 'setText' as const, id: 'child', before: 'Child', after: 'Updated' }
+  expect(applyCommand(doc, { type: 'composite', commands: [change, { ...change, id: 'missing' }] }).ok).toBe(false)
+  expect(doc).toEqual(before)
+  expect(applyCommand(doc, { type: 'composite', commands: [{ type: 'composite', commands: [change] },
+    { type: 'setProps', id: 'child', before: {}, after: { notes: 'note' } }] }).ok).toBe(true)
+  expect(doc.document_revision).toBe(before.document_revision + 1)
+  expect(doc.topics[1]).toMatchObject({ text: 'Updated', notes: 'note' })
+})
+
+test('M2 replacing or removing an image preserves shared assets and Undo restores the original asset', () => {
+  const doc = app.getState().doc!
+  const data = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/azoAAAAASUVORK5CYII='
+  const shared = { id: 'shared', mime: 'image/png' as const, width: 1, height: 1, hash: 'hash', data_url: data }
+  doc.assets.push(shared)
+  const image = { asset_id: shared.id, placement: 'below' as const, fit: 'contain' as const, width_fraction: 0.3 }
+  doc.topics[0].image = image
+  doc.topics[1].image = image
+  const replacement = { ...shared, id: 'fresh', hash: 'fresh-hash', width: 2 }
+  expect(app.getState().dispatch({ type: 'attachImage', id: 'child', before: image, after: { ...image, asset_id: replacement.id }, asset: replacement }, 'Replace')).toBe(true)
+  expect(app.getState().doc?.assets.map(asset => asset.id)).toEqual(['shared', 'fresh'])
+  expect(app.getState().dispatch({ type: 'removeImage', id: doc.central_topic_id, before: image }, 'Remove')).toBe(true)
+  expect(app.getState().doc?.assets.map(asset => asset.id)).toEqual(['fresh'])
+  app.getState().undo()
+  expect(app.getState().doc?.assets.map(asset => asset.id)).toEqual(['shared', 'fresh'])
+})
+
+test('H6 styling a branch affects its source and descendant incoming edges only', async () => {
+  const { resolveStyle } = await import('../lib/core/style')
+  const doc = app.getState().doc!
+  doc.topics[1].branch_style_override = { edge_color: '#abcdef', edge_width_world: 5, edge_routing: 'straight' }
+  const downstream = newTopic({ id: 'grandchild', parent_id: 'child', text: 'Nested' })
+  doc.topics.push(downstream)
+  for (const node of [doc.topics[1], downstream]) expect(resolveStyle(doc, node).edge).toMatchObject({ color: '#abcdef', width: 5, routing: 'straight' })
+  expect(resolveStyle(doc, doc.topics[0]).edge.color).not.toBe('#abcdef')
+})
+
+test('H10, M14 and M16 validate new import values and preserve stored legacy data', async () => {
+  const { exportJSON, exportOPML, sanitizeFileName } = await import('../lib/io/exporters')
+  const doc = structuredClone(app.getState().doc!)
+  doc.document_revision = 0
+  doc.topics[0].role = 'floating'
+  doc.topics[1].url = 'ftp://example.invalid/doc'
+  doc.topics[1].style.box_style = { fill: 'transparent' }
+  doc.drawings.push({ id: 'dot', kind: 'pen', points: [{ x: 1, y: 2 }],
+    color: '#000000', width_world: 2, opacity: 1, layer_order: 0 })
+  const raw = JSON.stringify(doc)
+  const legacy = parseProjectJSON(raw, { storedDepth: true })
+  expect(legacy.doc.document_revision).toBe(0)
+  expect(legacy.doc.topics[1].url).toBe(doc.topics[1].url)
+  const imported = parseProjectJSON(raw)
+  expect(imported.doc.document_revision).toBe(1)
+  expect(imported.doc.topics[0].role).toBe('central')
+  expect(imported.doc.topics[1].url).toBeNull()
+  expect(imported.doc.topics[1].style.box_style?.fill).toBe('transparent')
+  expect(imported.doc.drawings[0].points).toHaveLength(1)
+  expect(imported.report.warnings).toHaveLength(3)
+  const options = { scope: 'entire' as const } as Parameters<typeof exportJSON>[1]
+  expect(exportOPML(doc, options)).not.toContain('ftp:')
+  expect(JSON.parse(exportJSON(legacy.doc, options)).document_revision).toBe(1)
+  expect(sanitizeFileName('...\t')).toBe('du-an')
+  expect(sanitizeFileName('Sơ đồ / Bản 2')).toBe('Sơ đồ - Bản 2')
+})
+
+test.each(['manual', 'automatic'] as const)('retained draft and backup cannot be recovered or discarded after %s purge', async mode => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  const item = pushTrash(doc)
+  if (mode === 'automatic') for (let i = 0; i < 49; i++) pushTrash(newProjectDoc('Other ' + i))
+  memory.delete(K.project(id))
+  const newer = structuredClone(doc)
+  newer.document_revision++
+  newer.topics[1].text = 'Only in backup'
+  const rawBackup = JSON.stringify([{ rev: newer.document_revision, json: JSON.stringify(newer) }])
+  const rawJournal = JSON.stringify({ journal_schema_version: 1, editor_session_id: 'other-tab', project_created_at: doc.created_at,
+    project_id: id, node_id: 'child', field: 'title', base_document_revision: newer.document_revision,
+    base_field_value: 'Only in backup', draft_text: 'Draft', timestamp: doc.updated_at })
+  memory.set(K.backup(id), rawBackup)
+  memory.set(K.journal(id), rawJournal)
+  const stale = collectRecoveryCandidates()[0]
+  expect(stale?.draft?.draft_text).toBe('Draft')
+
+  failKey = K.trash
+  if (mode === 'automatic') expect(() => pushTrash(newProjectDoc('Overflow'))).toThrow('TEST_QUOTA')
+  else expect(await app.getState().purgeTrash(item)).toBe(false)
+  expect(trashList().some(row => row.id === id)).toBe(true)
+  expect(memory.get(K.backup(id))).toBe(rawBackup)
+  expect(memory.get(K.journal(id))).toBe(rawJournal)
+
+  failKey = ''
+  if (mode === 'automatic') pushTrash(newProjectDoc('Overflow'))
+  else expect(await app.getState().purgeTrash(item)).toBe(true)
+  expect(trashList().some(row => row.id === id)).toBe(false)
+  expect(memory.get(K.purgeRetention)).toContain(id)
+  expect(collectRecoveryCandidates()).toEqual([])
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none', recovery: { open: true, candidates: [stale] } })
+  const afterPurge = [...memory.entries()]
+  expect(await app.getState().applyRecovery(0, true)).toBe(false)
+  await app.getState().dismissRecovery(0)
+  expect([...memory.entries()]).toEqual(afterPurge)
+  expect(memory.get(K.journal(id))).toBe(rawJournal)
+  expect(memory.get(K.backup(id))).toBe(rawBackup)
+
+  const reused = { ...structuredClone(doc), created_at: '2030-01-01T00:00:00.000Z' }
+  memory.set(K.project(id), JSON.stringify(reused))
+  const reusedMeta = metaFromDoc(reused)
+  memory.set(K.registry, JSON.stringify([reusedMeta]))
+  const fresh = { ...reused, document_revision: 10 }
+  const scoped = generationAuxiliaryKey('backup', id, reusedMeta.storageEpoch!)
+  memory.set(scoped, JSON.stringify([{ rev: 10, json: JSON.stringify(fresh) }]))
+  expect(collectRecoveryCandidates().map(candidate => [candidate.kind, candidate.doc.created_at])).toEqual([['backup', reused.created_at]])
+  expect(memory.get(K.backup(id))).toBe(rawBackup)
+})
+
+test('an already-open V3 file at revision zero opens without rewriting the saved document', async () => {
+  const original = parseProjectJSON(JSON.stringify(app.getState().doc!)).doc
+  original.document_revision = 0
+  const id = original.project_id
+  const raw = JSON.stringify(original)
+  memory.set(K.project(id), raw)
+  memory.set(K.registry, JSON.stringify([metaFromDoc(original)]))
+  const { doc: imported, normalizedV3RevisionZero } = parseProjectJSON(raw)
+  const options = { normalizedV3RevisionZero }
+  expect(imported.document_revision).toBe(1)
+  expect(normalizedV3RevisionZero).toBe(true)
+  expect(inspectNativeImportId(imported, options)).toMatchObject({ kind: 'equivalent', raw })
+  expect(await commitNativeOpen(imported, options)).toMatchObject({ kind: 'saved', raw, doc: { document_revision: 0 } })
+  expect(memory.get(K.project(id))).toBe(raw)
+
+  const external = structuredClone(original)
+  external.topics[1].notes = 'Other tab'
+  const changed = JSON.stringify(external)
+  memory.set(K.project(id), changed)
+  expect(await commitNativeOpen(imported, options)).toMatchObject({ kind: 'conflict' })
+  expect(memory.get(K.project(id))).toBe(changed)
+})
+
+test('one-point pen and highlighter have a round stroke in the scene and keep one point in JSON', async () => {
+  const { buildScene, sceneToSVG } = await import('../lib/scene/scene')
+  const doc = app.getState().doc!
+  for (const [kind, x] of [['pen', 200], ['highlighter', 250]] as const) {
+    doc.drawings.push({ id: kind, kind, points: [{ x, y: 80 }], color: '#090909',
+      width_world: 5, opacity: kind === 'highlighter' ? 0.35 : 1, layer_order: 0 })
+  }
+  const roundTrip = parseProjectJSON(JSON.stringify(doc)).doc
+  const scene = buildScene(roundTrip)
+  expect(scene.drawings.map(drawing => drawing.d)).toEqual(['M 200 80 L 200 80', 'M 250 80 L 250 80'])
+  expect(sceneToSVG(scene, { background: 'transparent', padding: 0 })).toContain('stroke-linecap="round"')
+  expect(roundTrip.drawings).toEqual(doc.drawings)
+})
+
+test('manual purge keeps the item if publishing protection fails before removing it', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  memory.delete(K.project(id))
+  const item = pushTrash(doc)
+  const camera = '{"camera":{"x":20,"y":40,"zoom":1}}'
+  memory.set(K.session(id), camera)
+  const prior = [...memory.entries()]
+  failKey = K.purgeRetention
+  expect(await app.getState().purgeTrash(item)).toBe(false)
+  expect([...memory.entries()]).toEqual(prior)
+  failKey = ''
+  expect(await app.getState().purgeTrash(item)).toBe(true)
+  expect(memory.get(K.session(id))).toBe(camera)
+  expect(trashList()).toEqual([])
+})
+
+test('auto purge publishes protection even when it cannot remove a verified backup and draft', () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  memory.delete(K.project(id))
+  const item = pushTrash(doc)
+  for (let i = 0; i < 49; i++) pushTrash(newProjectDoc('Existing deletion ' + i))
+  const backup = JSON.stringify([{ rev: doc.document_revision, json: JSON.stringify(doc) }])
+  const draft = JSON.stringify({ journal_schema_version: 1, project_id: id, node_id: 'child',
+    field: 'title', base_document_revision: doc.document_revision, base_field_value: 'Child',
+    draft_text: 'Old title draft', timestamp: doc.updated_at })
+  memory.set(K.backup(id), backup)
+  memory.set(K.journal(id), draft)
+  const remove = localStorage.removeItem
+  localStorage.removeItem = key => {
+    if (key === K.journal(id)) throw new Error('TEST_CLEANUP_FAILED')
+    remove(key)
+  }
+  try { pushTrash(newProjectDoc('51st project')) }
+  finally { localStorage.removeItem = remove }
+  expect(trashList().some(entry => entry.id === item.id)).toBe(false)
+  expect(trashList()).toHaveLength(50)
+  expect(memory.get(K.backup(id))).toBe(backup)
+  expect(memory.get(K.journal(id))).toBe(draft)
+  expect(collectRecoveryCandidates()).toEqual([])
+})
+
+test.each([K.registry, K.settings])('V3 metadata retry preserves linked content and requires the original revision evidence (%s)', async metadataKey => {
+  const doc = parseProjectJSON(JSON.stringify(app.getState().doc!)).doc
+  const id = doc.project_id
+  doc.document_revision = 0
+  doc.crosslinks.push({ id: 'qa-link', source: 'child', target: doc.central_topic_id, arrow_end: true })
+  doc.assets.push({ id: 'img', mime: 'image/png', width: 1, height: 1, hash: 'h',
+    data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' })
+  doc.topics[1].image = { asset_id: 'img', fit: 'contain', placement: 'below', width_fraction: 0.5 }
+  const raw = JSON.stringify(doc)
+  memory.set(K.project(id), raw)
+  memory.set(K.registry, JSON.stringify([metaFromDoc(doc)]))
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  const original = buildImportPreview('map.mindmap.json', raw)
+  const revised = buildImportPreview('map.mindmap.json', JSON.stringify({ ...doc, document_revision: 1 }))
+  const missingRevision = buildImportPreview('map.mindmap.json', JSON.stringify({ ...doc, document_revision: undefined }))
+  expect(original.nativeDoc).toEqual(revised.nativeDoc)
+  expect(original.normalizedV3RevisionZero).toBe(true)
+  expect(revised.normalizedV3RevisionZero).toBeUndefined()
+  expect(inspectNativeImportId(missingRevision.nativeDoc!)).toMatchObject({ kind: 'collision' })
+  const writes = localStorage.setItem
+  const projectWrites: string[] = []
+  localStorage.setItem = (key, value) => { if (key === K.project(id)) projectWrites.push(value); writes(key, value) }
+  try {
+    failKey = metadataKey
+    const task = { taskId: 'metadata-' + id, normalizedV3RevisionZero: original.normalizedV3RevisionZero }
+    expect(await app.getState().openNativeDoc(original.nativeDoc!, task)).toBe(false)
+    const epoch = loadRegistry().find(row => row.id === id)?.storageEpoch
+    failKey = ''
+    expect(await app.getState().openNativeDoc(revised.nativeDoc!, { taskId: task.taskId })).toBe(false)
+    expect(await app.getState().openNativeDoc(original.nativeDoc!, task)).toBe(true)
+    expect(memory.get(K.project(id))).toBe(raw)
+    expect(projectWrites).toEqual([])
+    expect(loadRegistry().filter(row => row.id === id)).toHaveLength(1)
+    if (epoch) expect(loadRegistry().find(row => row.id === id)?.storageEpoch).toBe(epoch)
+    const active = app.getState()
+    app.setState({ past: [{ label: 'existing QA history', before: raw, after: raw, bytes: raw.length }] })
+    const history = app.getState().past
+    expect(await app.getState().openNativeDoc(original.nativeDoc!, task)).toBe(true)
+    expect(app.getState().generation).toBe(active.generation)
+    expect(app.getState().past).toBe(history)
+    expect(app.getState().doc?.crosslinks).toEqual(doc.crosslinks)
+    expect(app.getState().doc?.assets).toEqual(doc.assets)
+  } finally {
+    localStorage.setItem = writes
+    failKey = ''
+  }
+})
+
+test('a new V3 import resumes its verified write only with the same revision provenance and task', async () => {
+  const doc = newProjectDoc('New normalized V3')
+  doc.document_revision = 0
+  const original = buildImportPreview('new.mindmap.json', JSON.stringify(doc))
+  const explicit = buildImportPreview('new.mindmap.json', JSON.stringify({ ...doc, document_revision: 1 }))
+  const taskId = 'native-new-' + doc.project_id
+  const key = K.project(doc.project_id)
+  const writes = localStorage.setItem
+  let projectWrites = 0
+  localStorage.setItem = (name, value) => { if (name === key) projectWrites++; writes(name, value) }
+  try {
+    failKey = K.registry
+    const correct = { taskId, normalizedV3RevisionZero: original.normalizedV3RevisionZero }
+    expect(await app.getState().openNativeDoc(original.nativeDoc!, correct)).toBe(false)
+    const raw = memory.get(key)
+    expect(raw).toBe(JSON.stringify(original.nativeDoc))
+    failKey = ''
+    expect(await app.getState().openNativeDoc(explicit.nativeDoc!, { taskId: taskId + '-new-file' })).toBe(false)
+    expect(await app.getState().openNativeDoc(original.nativeDoc!, correct)).toBe(true)
+    expect(memory.get(key)).toBe(raw)
+    expect(projectWrites).toBe(1)
+    expect(loadRegistry().filter(row => row.id === doc.project_id)).toHaveLength(1)
+  } finally { localStorage.setItem = writes; failKey = '' }
+})
+
+test('V3 retry proves the prepared registry on a lost reply and rejects a replaced epoch', async () => {
+  const original = newProjectDoc('Registry acknowledgement')
+  original.document_revision = 0
+  const preview = buildImportPreview('open.mindmap.json', JSON.stringify(original))
+  const doc = preview.nativeDoc!, id = doc.project_id
+  const write = localStorage.setItem
+  let projectWrites = 0
+  localStorage.setItem = (key, value) => {
+    write(key, value)
+    if (key === K.project(id)) projectWrites++
+    if (key === K.registry) throw Error('registry reply lost')
+  }
+  const opts = { taskId: 'lost-registry-' + id, normalizedV3RevisionZero: preview.normalizedV3RevisionZero }
+  try {
+    expect(await app.getState().openNativeDoc(doc, opts)).toBe(false)
+  } finally { localStorage.setItem = write }
+  const firstEpoch = loadRegistry().find(row => row.id === id)!.storageEpoch
+  expect(await app.getState().openNativeDoc(doc, opts)).toBe(true)
+  expect(loadRegistry().find(row => row.id === id)!.storageEpoch).toBe(firstEpoch)
+  expect(projectWrites).toBe(1)
+
+  await seed()
+  const second = { ...doc, project_id: id + '-replacement' }
+  failKey = K.settings
+  const other = { ...opts, taskId: opts.taskId + '-replacement' }
+  expect(await app.getState().openNativeDoc(second, other)).toBe(false)
+  failKey = ''
+  const changed = JSON.stringify(loadRegistry().map(row => ({ ...row, storageEpoch: 'external-epoch' })))
+  memory.set(K.registry, changed)
+  const before = [...memory]
+  expect(await app.getState().openNativeDoc(second, other)).toBe(false)
+  expect([...memory]).toEqual(before)
+})
+
+test('V3 waits for protection inside the lock and never activates an obsolete preview', async () => {
+  const doc = parseProjectJSON(JSON.stringify(newProjectDoc('original opened revision'))).doc
+  doc.document_revision = 0
+  const key = K.project(doc.project_id)
+  memory.set(key, JSON.stringify(doc))
+  memory.set(K.registry, JSON.stringify([metaFromDoc(doc)]))
+  const { doc: candidate, normalizedV3RevisionZero } = parseProjectJSON(JSON.stringify(doc))
+  const previous = app.getState().doc
+  let started!: () => void
+  let release!: () => void
+  const waiting = new Promise<void>(resolve => { started = resolve })
+  const hold = new Promise<void>(resolve => { release = resolve })
+  const root = window as unknown as {
+    webkit?: { messageHandlers: { ommTransfer: { postMessage: (msg: { reqId: string }) => void } } }
+    __ommResolveNativeTransfer: (event: { reqId: string; result: { ok: boolean } }) => void
+  }
+  root.webkit = { messageHandlers: { ommTransfer: { postMessage({ reqId }) {
+    started()
+    void hold.then(() => root.__ommResolveNativeTransfer({ reqId, result: { ok: true } }))
+  } } } }
+  try {
+    const external = { ...doc, name: 'External change', document_revision: 1 }
+    // The other window acquired the write lock first. The import may wait, then must check the actual current bytes.
+    const competing = withStorageWrite(async () => { await hold; memory.set(key, JSON.stringify(external)) })
+    const open = app.getState().openNativeDoc(candidate, { normalizedV3RevisionZero })
+    release()
+    await waiting
+    await competing
+    expect(await open).toBe(false)
+    expect(app.getState().doc).toBe(previous)
+    expect(memory.get(key)).toBe(JSON.stringify(external))
+  } finally { delete root.webkit }
+})
+
+test('a reused ID keeps an unattributed legacy draft and recovers the new draft from its own epoch', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  const oldKey = K.journal(id)
+  const oldDraft = JSON.stringify({ journal_schema_version: 1, project_id: id, node_id: 'child', field: 'title',
+    base_document_revision: doc.document_revision, draft_text: 'Legacy draft', timestamp: doc.updated_at })
+  memory.set(oldKey, oldDraft)
+  const meta = metaFromDoc(doc)
+  expect(meta.ignoreLegacyAuxiliary).toBe(true)
+  memory.set(K.registry, JSON.stringify([meta]))
+  app.setState({ registry: [meta] })
+  expect(collectRecoveryCandidates()).toEqual([])
+  expect(edit('Legacy draft')).toBe(true)
+  expect(await app.getState().saveNow()).toMatchObject({ kind: 'saved' })
+  expect(memory.get(oldKey)).toBe(oldDraft)
+  app.getState().startEdit('child', 'title')
+  app.getState().updateDraft('Uncommitted current generation')
+  await Bun.sleep(560)
+  const key = generationAuxiliaryKey('journal', id, meta.storageEpoch!)
+  expect(memory.get(oldKey)).toBe(oldDraft)
+  expect(collectRecoveryCandidates().map(c => [c.journalKey, c.draft?.draft_text])).toEqual([[key, 'Uncommitted current generation']])
+  app.getState().cancelEdit()
+  await withStorageWrite(() => {})
+  expect(memory.has(key)).toBe(false)
+  expect(memory.get(oldKey)).toBe(oldDraft)
+})
+
+test('reimporting the same ID and creation date isolates a dated draft from editing, recovery and native close', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  const raw = JSON.stringify(doc)
+  const oldKey = K.journal(id)
+  const oldDraft = JSON.stringify({ journal_schema_version: 1, project_id: id, project_created_at: doc.created_at,
+    node_id: 'child', field: 'title', base_document_revision: doc.document_revision, base_field_value: 'Child',
+    draft_text: 'Old dated draft', timestamp: doc.updated_at })
+  memory.set(K.registry, JSON.stringify([metaFromDoc(doc)]))
+  memory.set(oldKey, oldDraft)
+  const proposal = collectRecoveryCandidates()[0]
+  expect(proposal.draft?.draft_text).toBe('Old dated draft')
+  memory.delete(K.registry)
+  memory.delete(K.project(id))
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  expect(await app.getState().openNativeDoc(parseProjectJSON(raw).doc, { taskId: id })).toBe(true)
+  const meta = loadRegistry()[0]
+  expect(meta.ignoreLegacyAuxiliary).toBe(true)
+  expect(meta.storageEpoch).not.toBe(proposal.sourceEpoch)
+  expect(collectRecoveryCandidates()).toEqual([])
+  app.setState({ recovery: { open: true, candidates: [proposal] } })
+  expect(await app.getState().applyRecovery(0, true)).toBe(false)
+  await app.getState().dismissRecovery(0)
+  expect(memory.get(oldKey)).toBe(oldDraft)
+
+  const scoped = generationAuxiliaryKey('journal', id, meta.storageEpoch!)
+  app.getState().startEdit('child', 'title')
+  app.getState().updateDraft('New draft')
+  await Bun.sleep(560)
+  expect(collectRecoveryCandidates().map(c => [c.journalKey, c.draft?.draft_text])).toEqual([[scoped, 'New draft']])
+  expect(memory.get(oldKey)).toBe(oldDraft)
+  app.getState().cancelEdit()
+  await withStorageWrite(() => {})
+  expect(memory.has(scoped)).toBe(false)
+  app.getState().startEdit('child', 'title')
+  app.getState().updateDraft('New title to save on close')
+  expect(inspectNativeCloseState('close-with-dated-legacy-draft').decision).toBe('confirm-dirty')
+  expect(await commitAndFlushNativeClose('close-with-dated-legacy-draft')).toMatchObject({ ok: true })
+  expect(memory.has(scoped)).toBe(false)
+  expect(memory.get(oldKey)).toBe(oldDraft)
+  expect(loadProject(id)?.topics[1].text).toBe('New title to save on close')
+})
+
+test('recovery picks the newest eligible backup across both keys and rejects a concurrent equal-revision conflict', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  const meta = metaFromDoc(doc)
+  memory.set(K.registry, JSON.stringify([meta]))
+  const scopedKey = generationAuxiliaryKey('backup', id, meta.storageEpoch!)
+  const legacyKey = K.backup(id)
+  const newest = { ...doc, document_revision: 9 }
+  newest.crosslinks = [{ id: 'related', source: 'child', target: doc.central_topic_id }]
+  newest.assets = [{ id: 'img', mime: 'image/png', width: 1, height: 1, hash: 'h',
+    data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==' }]
+  newest.topics = structuredClone(doc.topics)
+  newest.topics[1].image = { asset_id: 'img', fit: 'contain', placement: 'below', width_fraction: .5 }
+  const ring = (d: typeof newest) => JSON.stringify([{ rev: d.document_revision, json: JSON.stringify(d) }])
+  const legacy = ring(newest)
+  memory.set(legacyKey, legacy)
+  memory.set(scopedKey, ring({ ...newest, document_revision: 2 }))
+  expect(collectRecoveryCandidates().map(c => [c.doc.document_revision, c.backupKey])).toEqual([[9, legacyKey]])
+  memory.set(scopedKey, 'broken JSON')
+  const proposal = collectRecoveryCandidates()[0]
+  expect(proposal.doc.document_revision).toBe(9)
+  memory.set(scopedKey, legacy)
+  expect(collectRecoveryCandidates().map(c => c.backupKey)).toEqual([scopedKey])
+  const conflict = ring({ ...newest, name: 'Different content at 9' })
+  memory.set(scopedKey, conflict)
+  const conflicts: string[] = []
+  expect(collectRecoveryCandidates(() => {}, undefined, id => conflicts.push(id))).toEqual([])
+  expect(conflicts).toEqual([id])
+  app.setState({ recovery: { open: true, candidates: [proposal] } })
+  expect(await app.getState().applyRecovery(0, true)).toBe(false)
+  expect(memory.get(scopedKey)).toBe(conflict)
+  expect(memory.get(legacyKey)).toBe(legacy)
+  memory.set(scopedKey, 'broken JSON')
+  expect(await app.getState().applyRecovery(0, true)).toBe(true)
+  expect(app.getState().doc?.crosslinks).toEqual(newest.crosslinks)
+  expect(app.getState().doc?.assets).toEqual(newest.assets)
+})
+
+test('a backup-only reimport stays isolated after a registry failure and recovery rejects an obsolete epoch', async () => {
+  const doc = app.getState().doc!
+  const id = doc.project_id
+  const key = K.project(id)
+  const legacyKey = K.backup(id)
+  const legacy = JSON.stringify([{ rev: 9, json: JSON.stringify({ ...doc, name: 'Previous generation', document_revision: 9 }) }])
+  memory.set(legacyKey, legacy)
+  memory.delete(key)
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  const incoming = parseProjectJSON(JSON.stringify(doc)).doc
+  failKey = K.registry
+  expect(await app.getState().openNativeDoc(incoming, { taskId: id })).toBe(false)
+  failKey = ''
+  expect(await app.getState().openNativeDoc(incoming, { taskId: id })).toBe(true)
+  const meta = loadRegistry()[0]
+  expect(meta.ignoreLegacyAuxiliary).toBe(true)
+  expect(memory.get(legacyKey)).toBe(legacy)
+  expect(collectRecoveryCandidates()).toEqual([])
+
+  expect(edit('Current generation')).toBe(true)
+  expect(await app.getState().saveNow()).toMatchObject({ kind: 'saved' })
+  const scoped = generationAuxiliaryKey('backup', id, meta.storageEpoch!)
+  const saved = loadProject(id)!
+  expect(JSON.parse(memory.get(scoped)!)).toEqual([{ rev: saved.document_revision, json: JSON.stringify(saved) }])
+  expect(memory.get(legacyKey)).toBe(legacy)
+  memory.set(key, 'corrupt primary')
+  const proposal = collectRecoveryCandidates()[0]
+  expect(proposal).toMatchObject({ backupKey: scoped, sourceEpoch: meta.storageEpoch, doc: saved })
+  memory.set(K.registry, JSON.stringify([{ ...meta, storageEpoch: 'other epoch' }]))
+  app.setState({ recovery: { open: true, candidates: [proposal] } })
+  expect(await app.getState().applyRecovery(0, true)).toBe(false)
+  expect([...memory.keys()].filter(name => name.startsWith('omm.project.'))).toEqual([key])
+  expect(memory.get(legacyKey)).toBe(legacy)
+})
+
+test.each([
+  ['unwritten', true], ['unwritten', false], ['lost reply', true], ['lost reply', false],
+  ['settings failure', true], ['settings failure', false],
+] as const)('V3 metadata retry preserves recent visibility after %s, hidden=%s', async (stage, hidden) => {
+  const doc = parseProjectJSON(JSON.stringify(newProjectDoc('V3 recent retry'))).doc
+  doc.document_revision = 0
+  const id = doc.project_id
+  const raw = JSON.stringify(doc)
+  const projectKey = K.project(id)
+  memory.set(projectKey, raw)
+  const { storageEpoch: _epoch, ...oldMeta } = metaFromDoc(doc)
+  memory.set(K.registry, JSON.stringify([{ ...oldMeta, ...(!hidden ? { recentHidden: true } : {}) }]))
+  const options = { taskId: id, normalizedV3RevisionZero: true as const }
+  const parsed = parseProjectJSON(raw).doc
+  const write = localStorage.setItem
+  let registryWrites = 0
+  let projectWrites = 0
+  localStorage.setItem = (key, value) => {
+    if (key === projectKey) projectWrites++
+    if (key === K.registry && stage === 'unwritten') throw Error('registry rejected')
+    if (key === K.settings && stage === 'settings failure') throw Error('settings rejected')
+    write(key, value)
+    if (key === K.registry && stage === 'lost reply') throw Error('registry acknowledgement lost')
+  }
+  try {
+    expect(await app.getState().openNativeDoc(parsed, options)).toBe(false)
+    const recorded = loadRegistry().find(row => row.id === id)!
+    const { recentHidden: _hidden, ...current } = recorded
+    const lastOpened = '2032-01-01T00:00:00.000Z'
+    memory.set(K.registry, JSON.stringify([{ ...current, lastOpened, ...(hidden ? { recentHidden: true } : {}) }]))
+    localStorage.setItem = (key, value) => {
+      if (key === K.registry) registryWrites++
+      if (key === projectKey) projectWrites++
+      write(key, value)
+    }
+    expect(await app.getState().openNativeDoc(parsed, options)).toBe(true)
+    const restored = loadRegistry().find(row => row.id === id)!
+    expect(restored.lastOpened).toBe(lastOpened)
+    expect(restored.recentHidden).toBe(hidden ? true : undefined)
+    expect(restored.storageEpoch).toBeTruthy()
+    if (recorded.storageEpoch) expect(restored.storageEpoch).toBe(recorded.storageEpoch)
+    expect(registryWrites).toBe(stage === 'unwritten' ? 1 : 0)
+    expect(projectWrites).toBe(0)
+    expect(memory.get(projectKey)).toBe(raw)
+  } finally { localStorage.setItem = write }
 })

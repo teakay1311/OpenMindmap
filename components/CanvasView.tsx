@@ -12,11 +12,12 @@ import { BranchClipboard, pasteBranch } from '../lib/core/clipboard'
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { placeOverlay } from '../lib/scene/overlay'
 import { useApp } from '../lib/store'
-import { CROSSLINK_LABEL_FONT, NOTE_BADGE_PATH, URL_BADGE_LINK_PATHS, buildScene, computeBounds, measureNodeContent, pillPath, pillRadius, Scene, SceneNode, SceneEdge, SceneCrosslink, SceneDrawing } from '../lib/scene/scene'
+import { CROSSLINK_LABEL_FONT, NOTE_BADGE_PATH, URL_BADGE_LINK_PATHS, arrowShapePath, buildScene, computeBounds, measureNodeContent, nodeShapePath, shapeBorderAnchor, Scene, SceneNode, SceneEdge, SceneCrosslink, SceneDrawing } from '../lib/scene/scene'
 import { classifyAutoDragTarget, AutoDragResult } from '../lib/scene/dragTarget'
 import { resolveStyle } from '../lib/core/style'
 import { getTopic, childrenOf, descendantsOf, isDescendantOrSelf } from '../lib/core/tree'
-import { Topic, uuid, Crosslink, DrawingObject, LayoutKind, ProjectDocV3 } from '../lib/core/types'
+import { Modal } from './dialogs'
+import { Topic, uuid, Crosslink, DrawingObject, LayoutKind, ProjectDocV3, isManualLayout, validTopicUrl } from '../lib/core/types'
 import { NODE_ICONS } from '../lib/scene/icons'
 import { PlusIcon, UploadIcon, CheckCircleIcon, AlertTriangleIcon, XCircleIcon, InfoCircleIcon, CloseIcon } from './ui-icons'
 
@@ -39,13 +40,13 @@ function chevronPlacementOf(
   const hidden = n.collapsed ? n.hidden : 0
   const badgeW = hidden > 0 ? (hidden > 99 ? 26 : hidden > 9 ? 20 : 14) : 0
   let side: ChevronSide = 'right'
-  if (layoutKind === 'tree' || layoutKind === 'organization') {
+  if (layoutKind === 'tree' || layoutKind === 'organization' || layoutKind === 'flowchart' || layoutKind === 'matrix') {
     side = direction === 'bottom' ? 'top' : 'bottom'
   } else if (layoutKind === 'timeline') {
-    if (n.isCentral) side = 'right'
-    else if (centralBox && n.box.y + n.box.h / 2 < centralBox.y + 1) side = 'top'
+    if (n.isCentral) side = direction === 'left' ? 'left' : 'right'
+    else if (centralBox && n.box.y + n.box.h / 2 < centralBox.y + centralBox.h / 2) side = 'top'
     else side = 'bottom'
-  } else if (layoutKind === 'logic') {
+  } else if (layoutKind === 'logic' || layoutKind === 'brace') {
     side = direction === 'left' ? 'left' : 'right'
   } else if (layoutKind === 'balanced') {
     if (n.isCentral) side = direction === 'left' ? 'left' : 'right'
@@ -53,7 +54,7 @@ function chevronPlacementOf(
     else side = 'right'
   } else if (layoutKind === 'fishbone') {
     side = direction === 'left' ? 'right' : 'left'
-  } else if (layoutKind === 'radial') {
+  } else if (layoutKind === 'radial' || layoutKind === 'concept') {
     if (!n.isCentral && centralBox) {
       const dx = (n.box.x + n.box.w / 2) - (centralBox.x + centralBox.w / 2)
       const dy = (n.box.y + n.box.h / 2) - (centralBox.y + centralBox.h / 2)
@@ -63,43 +64,34 @@ function chevronPlacementOf(
   }
 
   if (side === 'bottom') {
-    const shiftX = badgeW > 0 ? -(badgeW + 2) / 2 : 0
-    const cx = n.box.x + n.box.w / 2 + shiftX
+    const cx = n.box.x + n.box.w / 2 + 13
     const cy = n.box.y + n.box.h + 13
     return { cx, cy, side, badgeRect: badgeW > 0 ? { x: cx + 7, y: cy - 8, w: badgeW, h: 16 } : undefined }
   }
   if (side === 'top') {
-    const shiftX = badgeW > 0 ? -(badgeW + 2) / 2 : 0
-    const cx = n.box.x + n.box.w / 2 + shiftX
+    const cx = n.box.x + n.box.w / 2 + 13
     const cy = n.box.y - 13
     return { cx, cy, side, badgeRect: badgeW > 0 ? { x: cx + 7, y: cy - 8, w: badgeW, h: 16 } : undefined }
   }
   if (side === 'left') {
     const cx = n.box.x - 14
-    const cy = n.box.y + n.box.h / 2
+    const cy = n.box.y + n.box.h / 2 - 13
     return { cx, cy, side, badgeRect: badgeW > 0 ? { x: cx - 7 - badgeW, y: cy - 8, w: badgeW, h: 16 } : undefined }
   }
   const cx = n.box.x + n.box.w + 14
-  const cy = n.box.y + n.box.h / 2
+  const cy = n.box.y + n.box.h / 2 - 13
   return { cx, cy, side: 'right', badgeRect: badgeW > 0 ? { x: cx + 7, y: cy - 8, w: badgeW, h: 16 } : undefined }
 }
 
-function connectorHandleOf(
-  n: SceneNode,
-  zoom: number,
-  layoutKind: LayoutKind = 'balanced',
-  direction?: string | null,
-  centralBox?: { x: number; y: number; w: number; h: number } | null,
-): { x: number; y: number; r: number } {
-  const r = 5 / zoom
-  const hasChevron = n.childCount > 0 || n.hidden > 0
-  if (!hasChevron) return { x: n.box.x + n.box.w + Math.max(4, 6 / zoom), y: n.box.y + n.box.h / 2, r }
-  const ch = chevronPlacementOf(n, layoutKind, direction, centralBox)
-  if (ch.side !== 'right') {
-    return { x: n.box.x + n.box.w + Math.max(4, 6 / zoom), y: n.box.y + n.box.h / 2, r }
+function resizeHandleOf(n: SceneNode, zoom: number) {
+  return { x: n.box.x + n.box.w, y: n.box.y + n.box.h, r: 5 / zoom }
+}
+function connectorHandleOf(n: SceneNode, zoom: number) {
+  return {
+    x: n.box.x + n.box.w + Math.max(6, (n.requestedBox ? 17 : 8) / zoom),
+    y: n.box.y + n.box.h / 2 + Math.max(12, (n.requestedBox ? 20 : 8) / zoom),
+    r: 5 / zoom,
   }
-  const badgeExtra = ch.badgeRect ? ch.badgeRect.w + 2 : 9
-  return { x: n.box.x + n.box.w + 14 + badgeExtra + Math.max(8, 10 / zoom), y: n.box.y + n.box.h / 2, r }
 }
 
 function drawingFillHit(obj: DrawingObject, w: Pt): boolean {
@@ -175,6 +167,8 @@ interface ActiveGesture {
   generation: number
   layoutKind: LayoutKind | null
   target: Element
+  tool: ReturnType<typeof useApp.getState>['tool']
+  drawMode: boolean
   rootId: string | null
   dragOriginId: string | null
   startBox: Pt | null
@@ -223,6 +217,9 @@ export function CanvasView() {
   const minimapOn = useApp((s) => s.minimapOn)
   const dispatch = useApp((s) => s.dispatch)
   const toast = useApp((s) => s.toast)
+  const [crosslinkEdit, setCrosslinkEdit] = useState<{ id: string; generation: number; field: 'label' | 'color'; value: string } | null>(null)
+  const crosslinkValue = crosslinkEdit?.value.trim() ?? ''
+  const crosslinkColorValid = crosslinkEdit?.field !== 'color' || /^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(crosslinkValue)
   const startEdit = useApp((s) => s.startEdit)
   const editor = useApp((s) => s.editor)
   const setHover = (id: string | null) => useApp.setState({ hoverId: id })
@@ -247,7 +244,8 @@ export function CanvasView() {
     const st = useApp.getState()
     const t = st.doc ? getTopic(st.doc, id) : undefined
     const url = t?.url ?? ''
-    if (/^(https?:|mailto:)/i.test(url)) window.open(url, '_blank', 'noopener')
+    const safe = validTopicUrl(url)
+    if (safe) window.open(safe, '_blank', 'noopener')
     else st.toast('warn', 'Liên kết không an toàn', 'Chỉ mở được http/https/mailto.')
   }, [])
   const onCheckboxToggle = useCallback((id: string) => {
@@ -372,20 +370,22 @@ export function CanvasView() {
   const scene: Scene | null = useMemo(() => {
     if (!doc || typeof document === 'undefined') return null
     try {
-      if (!revealId) return buildScene(doc, { includeDrawings: true })
+      if (!revealId && !focusRootId) return buildScene(doc, { includeDrawings: true })
       const ancestors = new Set<string>()
       const topics = new Map(doc.topics.map(topic => [topic.id, topic]))
-      let id = topics.get(revealId)?.parent_id
-      while (id && !ancestors.has(id)) {
-        ancestors.add(id)
-        id = topics.get(id)?.parent_id
+      for (const seed of [revealId, focusRootId]) {
+        let id = seed ? topics.get(seed)?.parent_id : null
+        while (id && !ancestors.has(id)) {
+          ancestors.add(id)
+          id = topics.get(id)?.parent_id
+        }
       }
       return buildScene({ ...doc, topics: doc.topics.map(topic => ancestors.has(topic.id) && topic.collapsed ? { ...topic, collapsed: false } : topic) }, { includeDrawings: true })
     } catch (e) {
       console.error('layout error', e)
       return null
     }
-  }, [doc, revealId])
+  }, [doc, revealId, focusRootId])
 
   const scene2: Scene | null = useMemo(() => {
     // scene đã lọc focus + sắp z-order ổn định
@@ -395,15 +395,17 @@ export function CanvasView() {
     const ids = new Set(nodes.map((n) => n.id))
     const edges = scene.edges.filter((e) => ids.has(e.from) && ids.has(e.to))
     const crosslinks = scene.crosslinks.filter((c) => ids.has(c.source) && ids.has(c.target))
+    const matrixCells = scene.matrixCells?.filter(cell => cell.topicId && ids.has(cell.topicId))
     return {
       ...scene,
       nodes,
       edges,
       crosslinks,
+      matrixCells,
       byId: new Map(nodes.map((n) => [n.id, n])),
       // Focus fit/minimap must use the visible subtree, not the whole document.
       // Drawings stay rendered per current behavior but do not expand focus bounds.
-      bounds: computeBounds(nodes, edges, [], crosslinks),
+      bounds: computeBounds(nodes, edges, [], crosslinks, matrixCells),
     }
   }, [scene, focusIds, revealId])
   const backDrawings = useMemo(() => scene2 ? scene2.drawings.filter((dr) => dr.obj.layer_order < 0) : [], [scene2])
@@ -612,7 +614,9 @@ export function CanvasView() {
     if (!scene2) return null
     for (let i = scene2.nodes.length - 1; i >= 0; i--) {
       const n = scene2.nodes[i]
-      if (w.x >= n.box.x && w.x <= n.box.x + n.box.w && w.y >= n.box.y && w.y <= n.box.y + n.box.h) return n
+      if (w.x < n.box.x || w.x > n.box.x + n.box.w || w.y < n.box.y || w.y > n.box.y + n.box.h) continue
+      if (n.shape === 'diamond' && Math.abs(2 * (w.x - n.box.x) / n.box.w - 1) + Math.abs(2 * (w.y - n.box.y) / n.box.h - 1) > 1) continue
+      return n
     }
     return null
   }, [scene2])
@@ -756,6 +760,8 @@ export function CanvasView() {
       generation,
       layoutKind: doc?.layout.kind ?? null,
       target: e.target as Element,
+      tool,
+      drawMode,
       rootId: null,
       dragOriginId: null,
       startBox: null,
@@ -770,18 +776,13 @@ export function CanvasView() {
     }
 
     // resize handles (fixed size, freeform)
-    if (tool === 'select' && doc?.layout.kind === 'freeform' && selection.length === 1) {
+    if (!drawMode && tool === 'select' && doc && isManualLayout(doc.layout.kind) && selection.length === 1) {
       const n = scene2?.byId.get(selection[0])
-      if (n && n.shape && getTopic(doc, n.id)?.style.box_style?.size_mode === 'fixed') {
-        const hs = 8 / camera.zoom
-        const corners = [
-          { x: n.box.x + n.box.w, y: n.box.y + n.box.h },
-        ]
-        for (const c of corners) {
-          if (Math.abs(w.x - c.x) < hs && Math.abs(w.y - c.y) < hs) {
-            setIt({ ...base, kind: 'resize', resizeId: n.id, resizeStart: { w: n.box.w, h: n.box.h } })
-            return
-          }
+      if (n?.requestedBox) {
+        const handle = resizeHandleOf(n, camera.zoom)
+        if (Math.hypot(w.x - handle.x, w.y - handle.y) <= handle.r + 2 / camera.zoom) {
+          setIt({ ...base, kind: 'resize', resizeId: n.id, resizeStart: { w: n.box.w, h: n.box.h } })
+          return
         }
       }
     }
@@ -801,8 +802,7 @@ export function CanvasView() {
     }
 
     const connector = !drawMode ? scene2?.byId.get(hoverId ?? selection[0]) : undefined
-    const cenBoxDown = doc && scene2 ? scene2.byId.get(doc.central_topic_id)?.box : null
-    const handlePt = connector ? connectorHandleOf(connector, camera.zoom, doc?.layout.kind, doc?.layout.direction, cenBoxDown) : null
+    const handlePt = connector ? connectorHandleOf(connector, camera.zoom) : null
     const handleOwner = connector && handlePt && Math.hypot(w.x - handlePt.x, w.y - handlePt.y) <= Math.max(handlePt.r + 2 / camera.zoom, 6 / camera.zoom) ? connector.id : null
     if (handleOwner) {
       setIt({ ...base, kind: 'handle', crosslinkFrom: handleOwner })
@@ -827,8 +827,8 @@ export function CanvasView() {
     if (hoveredNode) {
       toggleSelection(hoveredNode.id, e.shiftKey || e.ctrlKey || e.metaKey)
       let ids = selection.includes(hoveredNode.id) && selection.length > 1 && !e.shiftKey ? selection.filter(id => !!getTopic(doc!, id)) : [hoveredNode.id]
-      if (doc?.layout.kind === 'freeform' && moveBranchMode) ids = [...new Set(ids.flatMap(id => [id, ...descendantsOf(doc, id).map(t => t.id)]))]
-      if (doc && doc.layout.kind !== 'freeform') {
+      if (doc && isManualLayout(doc.layout.kind) && moveBranchMode) ids = [...new Set(ids.flatMap(id => [id, ...descendantsOf(doc, id).map(t => t.id)]))]
+      if (doc && !isManualLayout(doc.layout.kind)) {
         const selected = ids
         ids = selected.filter(id => !selected.some(parent => id !== parent && isDescendantOrSelf(doc, parent, id)))
         if (ids.includes(doc.central_topic_id) || new Set(ids.map(id => getTopic(doc, id)?.parent_id)).size > 1) return
@@ -884,7 +884,7 @@ export function CanvasView() {
     const appSt = useApp.getState()
     if (active && (!appSt.doc || appSt.doc !== active.doc || appSt.generation !== active.generation
       || appSt.doc.layout.kind !== active.layoutKind || appSt.saveStatus === 'conflict'
-      || appSt.transitionBusy || appSt.leavePrompt)) {
+      || appSt.tool !== active.tool || appSt.drawMode !== active.drawMode || appSt.transitionBusy || appSt.leavePrompt)) {
       cancelGesture()
       return
     }
@@ -911,12 +911,9 @@ export function CanvasView() {
       if (!nextHover && hoverId && !drawMode) {
         const prevNode = scene2?.byId.get(hoverId)
         if (prevNode) {
-          const cenBoxHover = doc && scene2 ? scene2.byId.get(doc.central_topic_id)?.box : null
-          const hp = connectorHandleOf(prevNode, cam.zoom, doc?.layout.kind, doc?.layout.direction, cenBoxHover)
-          const corridorY = Math.max(8 / cam.zoom, prevNode.box.h / 2 + 4 / cam.zoom)
-          const cy = prevNode.box.y + prevNode.box.h / 2
+          const hp = connectorHandleOf(prevNode, cam.zoom)
           if (w.x >= prevNode.box.x + prevNode.box.w - 4 / cam.zoom && w.x <= hp.x + hp.r + 8 / cam.zoom
-            && w.y >= cy - corridorY && w.y <= cy + corridorY) {
+            && w.y >= prevNode.box.y - 4 / cam.zoom && w.y <= Math.max(prevNode.box.y + prevNode.box.h, hp.y + hp.r) + 4 / cam.zoom) {
             nextHover = hoverId
           }
         }
@@ -934,15 +931,15 @@ export function CanvasView() {
         return
       case 'node': {
         if (!moved) return
-        if (doc?.layout.kind === 'freeform') {
+        if (isManualLayout(doc?.layout.kind)) {
           let nx = w.x - cur.startWorld.x, ny = w.y - cur.startWorld.y
           // snap guides
           let gv: number | null = null, gh: number | null = null
           const moved0 = cur.originBoxes.get(cur.ids[0])
-          if (moved0 && snapOn) {
-            const sp = settings.gridSpacing
-            nx = Math.round((moved0.x + nx) / sp) * sp - moved0.x
-            ny = Math.round((moved0.y + ny) / sp) * sp - moved0.y
+          const spacing = settings.gridSpacing
+          if (moved0 && snapOn && Number.isFinite(spacing) && spacing > 0) {
+            nx = Math.round((moved0.x + nx) / spacing) * spacing - moved0.x
+            ny = Math.round((moved0.y + ny) / spacing) * spacing - moved0.y
           } else if (moved0) {
             // snap to node centers
             for (const n of scene2!.nodes) {
@@ -1086,8 +1083,8 @@ export function CanvasView() {
       || active.generation !== generation
       || active.layoutKind !== (doc?.layout.kind ?? null)
       || saveStatus === 'conflict'
-      || tool !== 'select'
-      || drawMode
+      || active.tool !== tool
+      || active.drawMode !== drawMode
     ) {
       cancelGesture()
     }
@@ -1105,7 +1102,7 @@ export function CanvasView() {
     const syUp = rect ? e.clientY - rect.top : cur.pointerScreen.y
     const wUp = { x: (sxUp - sizeRef.current.w / 2) / cam.zoom + cam.x, y: (syUp - sizeRef.current.h / 2) / cam.zoom + cam.y }
     const movedUp = cur.moved || Math.hypot(e.clientX - cur.startClient.x, e.clientY - cur.startClient.y) > 5
-    const finalAutoDrop = cur.kind === 'node' && movedUp && doc && doc.layout.kind !== 'freeform'
+    const finalAutoDrop = cur.kind === 'node' && movedUp && doc && !isManualLayout(doc.layout.kind)
       ? computeAutoDrop(wUp, cur.ids, {
           startClient: cur.startClient,
           pointerClient: { x: e.clientX, y: e.clientY },
@@ -1116,11 +1113,11 @@ export function CanvasView() {
       : null
     cancelGesture()
     const appSt = useApp.getState()
-    if (!doc || appSt.doc !== active.doc || appSt.generation !== active.generation || doc.layout.kind !== active.layoutKind || appSt.transitionBusy || appSt.leavePrompt || appSt.saveStatus === 'conflict') return
+    if (!doc || appSt.doc !== active.doc || appSt.generation !== active.generation || doc.layout.kind !== active.layoutKind || appSt.tool !== active.tool || appSt.drawMode !== active.drawMode || appSt.transitionBusy || appSt.leavePrompt || appSt.saveStatus === 'conflict') return
     switch (cur.kind) {
       case 'node': {
         if (!movedUp) return
-        if (doc.layout.kind === 'freeform') {
+        if (isManualLayout(doc.layout.kind)) {
           const nx = cur.delta ? cur.delta.x : wUp.x - cur.startWorld.x
           const ny = cur.delta ? cur.delta.y : wUp.y - cur.startWorld.y
           const delta = cur.delta ?? { x: nx, y: ny }
@@ -1193,7 +1190,7 @@ export function CanvasView() {
         if (!cur.moved || !cur.crosslinkFrom) return
         const target = hitNode(cur.pointerWorld)
         if (!target || target.id === cur.crosslinkFrom) return
-        if (doc.layout.kind === 'freeform') {
+        if (isManualLayout(doc.layout.kind)) {
           setHandleChoice({ from: cur.crosslinkFrom, to: target.id, x: cur.pointerScreen.x, y: cur.pointerScreen.y, generation })
           return
         }
@@ -1302,34 +1299,34 @@ export function CanvasView() {
     const frontDr = hitDrawing(w, 'front')
     if (frontDr) {
       setSelection(['drawing:' + frontDr])
-      setMenu({ x: sx, y: sy, items: drawingMenuItems(frontDr) })
+      setMenu({ x: e.clientX, y: e.clientY, items: drawingMenuItems(frontDr) })
       return
     }
     const labelCl = hitCrosslinkLabel(w)
     if (labelCl) {
       setSelection(['crosslink:' + labelCl.id])
-      setMenu({ x: sx, y: sy, items: crosslinkMenuItems(labelCl.id) })
+      setMenu({ x: e.clientX, y: e.clientY, items: crosslinkMenuItems(labelCl.id) })
       return
     }
     const node = hitNode(w)
     if (node) {
       if (!selection.includes(node.id)) setSelection([node.id])
-      setMenu({ x: sx, y: sy, items: nodeMenuItems(node.id) })
+      setMenu({ x: e.clientX, y: e.clientY, items: nodeMenuItems(node.id) })
       return
     }
     const pathCl = hitCrosslinkPath(w)
     if (pathCl) {
       setSelection(['crosslink:' + pathCl.id])
-      setMenu({ x: sx, y: sy, items: crosslinkMenuItems(pathCl.id) })
+      setMenu({ x: e.clientX, y: e.clientY, items: crosslinkMenuItems(pathCl.id) })
       return
     }
     const backDr = hitDrawing(w, 'back')
     if (backDr) {
       setSelection(['drawing:' + backDr])
-      setMenu({ x: sx, y: sy, items: drawingMenuItems(backDr) })
+      setMenu({ x: e.clientX, y: e.clientY, items: drawingMenuItems(backDr) })
       return
     }
-    setMenu({ x: sx, y: sy, items: canvasMenuItems(w) })
+    setMenu({ x: e.clientX, y: e.clientY, items: canvasMenuItems(w) })
   }
 
   /* ---------- menu items ---------- */
@@ -1373,7 +1370,7 @@ export function CanvasView() {
     const t = st.doc && getTopic(st.doc, id)
     if (!t) return []
     const isCentral = st.doc!.central_topic_id === id || t.role === 'central'
-    const freeform = st.doc!.layout.kind === 'freeform'
+    const freeform = isManualLayout(st.doc!.layout.kind)
     const singleSelected = st.selection.length <= 1
     const canDemote = !isCentral && !!cmdBuildersDemote(id)
     const canPromote = !isCentral && !!cmdBuildersPromote(id)
@@ -1426,9 +1423,9 @@ export function CanvasView() {
     const c = st.doc?.crosslinks.find((x) => x.id === id)
     if (!c) return []
     return [
-      { label: 'Sửa nhãn…', onClick: () => { const label = window.prompt('Nhãn đường nối:', c.label ?? ''); if (label !== null) dispatch({ type: 'modifyCrosslink', id, before: { label: c.label ?? null }, after: { label: label || null } }, 'Sửa nhãn nối') } },
-      { label: 'Đảo chiều mũi tên', onClick: () => dispatch({ type: 'modifyCrosslink', id, before: { arrow_start: c.arrow_start, arrow_end: c.arrow_end }, after: { arrow_start: c.arrow_end === true, arrow_end: c.arrow_start === true } }, 'Đảo mũi tên') },
-      { label: 'Đổi màu', onClick: () => { const color = window.prompt('Màu hex (#RRGGBB):', c.color ?? '#8B5CF6'); if (color) dispatch({ type: 'modifyCrosslink', id, before: { color: c.color ?? null }, after: { color } }, 'Đổi màu nối') } },
+      { label: 'Sửa nhãn…', onClick: () => setCrosslinkEdit({ id, generation: st.generation, field: 'label', value: c.label ?? '' }) },
+      { label: 'Đảo chiều mũi tên', onClick: () => dispatch({ type: 'modifyCrosslink', id, before: { arrow_start: c.arrow_start, arrow_end: c.arrow_end }, after: { arrow_start: c.arrow_end !== false, arrow_end: c.arrow_start === true } }, 'Đảo mũi tên') },
+      { label: 'Đổi màu', onClick: () => setCrosslinkEdit({ id, generation: st.generation, field: 'color', value: c.color ?? '#8B5CF6' }) },
       { sep: true, label: '' },
       { label: 'Xóa đường nối', danger: true, onClick: () => { dispatch({ type: 'removeCrosslinks', crosslinks: [c] }, 'Xóa nối'); setSelection([]) } },
     ]
@@ -1448,7 +1445,7 @@ export function CanvasView() {
   }
   const canvasMenuItems = (w: Pt): MenuItem[] => {
     const st = useApp.getState()
-    const freeform = st.doc?.layout.kind === 'freeform'
+    const freeform = isManualLayout(st.doc?.layout.kind)
     return [
       ...(freeform && st.doc ? [
         { label: 'Thêm chủ đề nổi tại đây', onClick: () => {
@@ -1550,7 +1547,7 @@ export function CanvasView() {
         const w = worldFromScreen(e.clientX - rect.left, e.clientY - rect.top)
         const n = hitNode(w)
         if (n) startEdit(n.id, 'title')
-        else if (doc?.layout.kind === 'freeform') {
+        else if (isManualLayout(doc?.layout.kind)) {
           const t = { ...newTopicLite('Chủ đề nổi'), manual_position: { x: w.x, y: w.y } }
           dispatch({ type: 'addTopic', topic: t, parentId: null, index: null, focusEditor: false }, 'Thêm chủ đề nổi')
         }
@@ -1558,6 +1555,9 @@ export function CanvasView() {
       onDragOver={(e) => e.preventDefault()}
       onDrop={onFileDrop}
     >
+      {doc && !scene2 && <p role="alert" className="m-4 rounded-lg border border-[var(--border)] bg-[var(--panel)] p-3 text-[13px]">
+        Không dựng được sơ đồ. Cây quá sâu hoặc dữ liệu không hợp lệ với bố cục hiện tại. Bản lưu vẫn được giữ nguyên.
+      </p>}
       {doc && scene2 ? (() => {
         const gridStep = Math.max(4, settings.gridSpacing * camera.zoom)
         const ox = size.w / 2 - camera.x * camera.zoom
@@ -1575,6 +1575,9 @@ export function CanvasView() {
           <g transform={`translate(${ox} ${oy}) scale(${camera.zoom})`}>
             {/* back drawings (layer_order < 0) */}
             <DrawingLayer drawings={backDrawings} hideIds={it.kind === 'erase' ? it.ids : null} />
+            {scene2.matrixCells?.map((cell, index) => (
+              <rect key={index} x={cell.x} y={cell.y} width={cell.w} height={cell.h} rx={10} fill="none" stroke={scene2.matrixStroke} strokeWidth={1.2} strokeDasharray={cell.topicId ? undefined : '5 4'} pointerEvents="none" />
+            ))}
             {/* hierarchy edges — memo layer: chỉ re-render khi scene đổi */}
             <EdgeLayer edges={scene2.edges} />
             {/* crosslink paths + arrows (under node boxes) */}
@@ -1594,8 +1597,9 @@ export function CanvasView() {
             {scene2.nodes.filter((n) => selectionSet.has(n.id)).map((n) => (
               <g key={'sel' + n.id}>
                 <rect x={n.box.x - 3.5} y={n.box.y - 3.5} width={n.box.w + 7} height={n.box.h + 7} rx={9} fill="none" stroke="var(--accent)" strokeWidth={1.8} />
-                {doc.layout.kind === 'freeform' && n.id === selection[0] && getTopic(doc, n.id)?.style.box_style?.size_mode === 'fixed' && (
-                  <circle cx={n.box.x + n.box.w} cy={n.box.y + n.box.h} r={5 / camera.zoom} fill="var(--accent)" />
+                {!drawMode && tool === 'select' && selection.length === 1 && isManualLayout(doc.layout.kind) && n.id === selection[0] && n.requestedBox && (
+                  <circle data-omm-resize={n.id} cx={resizeHandleOf(n, camera.zoom).x}
+                    cy={resizeHandleOf(n, camera.zoom).y} r={resizeHandleOf(n, camera.zoom).r} fill="var(--accent)" />
                 )}
               </g>
             ))}
@@ -1604,38 +1608,39 @@ export function CanvasView() {
               const id = hoverId ?? selection[0]
               const n = scene2.byId.get(id)
               if (!n || id.startsWith('drawing:') || id.startsWith('crosslink:')) return null
-              const hp = connectorHandleOf(n, camera.zoom, doc.layout.kind, doc.layout.direction, scene2.byId.get(doc.central_topic_id)?.box)
+              const hp = connectorHandleOf(n, camera.zoom)
+              const anchor = shapeBorderAnchor(n.box, n.shape, n.r, hp)
               return (
                 <g data-omm-handle={n.id}>
-                  <line x1={n.box.x + n.box.w} y1={hp.y} x2={hp.x} y2={hp.y} stroke="var(--accent)" strokeWidth={1 / camera.zoom} strokeDasharray="2 2" opacity={0.55} />
+                  <line x1={anchor.x} y1={anchor.y} x2={hp.x} y2={hp.y} stroke="var(--accent)" strokeWidth={1 / camera.zoom} strokeDasharray="2 2" opacity={0.55} />
                   <circle cx={hp.x} cy={hp.y} r={hp.r} fill="var(--accent)" stroke="#fff" strokeWidth={1.5 / camera.zoom} opacity={0.95} />
                   <title>Kéo để nối chéo</title>
                 </g>
               )
             })()}
             {/* chevron + badge — đặt theo hướng mọc nhánh để tránh đè node hàng xóm */}
-            <ChevronLayer nodes={scene2.nodes} layoutKind={doc.layout.kind} direction={doc.layout.direction} centralBox={scene2.byId.get(doc.central_topic_id)?.box} onToggle={onChevronToggle} />
+            <ChevronLayer nodes={scene2.nodes} layoutKind={doc.layout.kind} direction={doc.layout.direction} centralBox={scene?.byId.get(doc.central_topic_id)?.box} onToggle={onChevronToggle} />
             {it.kind === 'resize' && it.resizeNext && it.resizeId && (() => {
               const node = scene2.byId.get(it.resizeId)
               return node && <rect x={node.box.x} y={node.box.y} width={it.resizeNext.w} height={it.resizeNext.h} fill="none" stroke="var(--accent)" strokeDasharray="4 3" pointerEvents="none" />
             })()}
             {/* DnD preview (LOCK-05: RAM only) */}
-            {it.kind === 'node' && it.moved && doc.layout.kind === 'freeform' && [...it.ids].map((id) => {
+            {it.kind === 'node' && it.moved && isManualLayout(doc.layout.kind) && [...it.ids].map((id) => {
               const n = scene2.byId.get(id)
               const o = it.originBoxes.get(id)
               if (!n || !o) return null
               const { x: dx, y: dy } = it.delta ?? { x: 0, y: 0 }
               return <g key={'gh' + id} opacity={0.65} pointerEvents="none" transform={`translate(${dx} ${dy})`}>
-                <rect x={n.box.x} y={n.box.y} width={n.box.w} height={n.box.h} rx={n.shape === 'pill' ? pillRadius(n.box.w, n.box.h) : n.r} fill={n.fill} stroke={n.stroke} strokeWidth={n.strokeWidth} />
+                <path d={nodeShapePath(n.box, n.shape, n.r)} fill={n.fill} stroke={n.stroke} strokeWidth={n.strokeWidth} />
                 <text x={n.textArea.x + dx * 0} y={n.textArea.y + 14} fontSize={n.textStyle.sizePx} fill={n.textStyle.color}>{n.textLines[0]?.text.slice(0, 24)}</text>
               </g>
             })}
-            {it.kind === 'node' && it.moved && doc.layout.kind !== 'freeform' && it.ids[0] && (() => {
+            {it.kind === 'node' && it.moved && !isManualLayout(doc.layout.kind) && it.ids[0] && (() => {
               const n = scene2.byId.get(it.ids[0])
               if (!n) return null
               const isFloatingGhost = it.intent === 'detach' || it.intent === 'move'
               return <g data-omm-drag-ghost={it.intent ?? 'none'} opacity={0.78} pointerEvents="none" transform={`translate(${it.pointerWorld.x - it.startWorld.x} ${it.pointerWorld.y - it.startWorld.y})`}>
-                <rect x={n.box.x} y={n.box.y} width={n.box.w} height={n.box.h} rx={n.shape === 'pill' ? pillRadius(n.box.w, n.box.h) : n.r} fill={n.fill} stroke={it.intent === 'invalid' ? 'var(--danger)' : isFloatingGhost ? 'var(--accent)' : n.stroke} strokeWidth={isFloatingGhost ? Math.max(2, n.strokeWidth) : n.strokeWidth} strokeDasharray={isFloatingGhost ? '6 3' : undefined} />
+                <path d={nodeShapePath(n.box, n.shape, n.r)} fill={n.fill} stroke={it.intent === 'invalid' ? 'var(--danger)' : isFloatingGhost ? 'var(--accent)' : n.stroke} strokeWidth={isFloatingGhost ? Math.max(2, n.strokeWidth) : n.strokeWidth} strokeDasharray={isFloatingGhost ? '6 3' : undefined} />
                 {it.ids.length > 1 || descendantsOf(doc, it.ids[0]).length > 0 ? (
                   <g>
                     <rect x={n.box.x} y={n.box.y + n.box.h + 6} width={n.box.w * 0.9} height={16} rx={8} fill="#334155" opacity={0.85} />
@@ -1661,8 +1666,8 @@ export function CanvasView() {
             {it.kind === 'handle' && it.crosslinkFrom && (() => {
               const n = scene2.byId.get(it.crosslinkFrom)
               if (!n) return null
-              const ax = n.box.x + n.box.w, ay = n.box.y + n.box.h / 2
-              return <line x1={ax} y1={ay} x2={it.pointerWorld.x} y2={it.pointerWorld.y} stroke="var(--accent)" strokeWidth={2} strokeDasharray="6 4" />
+              const p = shapeBorderAnchor(n.box, n.shape, n.r, it.pointerWorld)
+              return <line x1={p.x} y1={p.y} x2={it.pointerWorld.x} y2={it.pointerWorld.y} stroke="var(--accent)" strokeWidth={2} strokeDasharray="6 4" />
             })()}
             {/* live stroke */}
             {it.kind === 'stroke' && it.livePoints.length > 1 && (
@@ -1838,6 +1843,23 @@ export function CanvasView() {
         {drawMode && <DrawToolbar />}
       </div>
 
+      {crosslinkEdit && crosslinkEdit.generation === generation && (
+        <Modal title={crosslinkEdit.field === 'label' ? 'Sửa nhãn đường nối' : 'Đổi màu đường nối'} onClose={() => setCrosslinkEdit(null)}>
+          <form onSubmit={e => {
+            e.preventDefault()
+            const st = useApp.getState()
+            const current = st.generation === crosslinkEdit.generation && st.doc?.crosslinks.find(c => c.id === crosslinkEdit.id)
+            if (!current || !crosslinkColorValid) return
+            const { field } = crosslinkEdit
+            const value = field === 'label' ? crosslinkEdit.value : crosslinkValue
+            if (st.dispatch({ type: 'modifyCrosslink', id: current.id, before: { [field]: current[field] }, after: { [field]: value || null } }, field === 'label' ? 'Sửa nhãn nối' : 'Đổi màu nối')) setCrosslinkEdit(null)
+          }} className="flex flex-col gap-3">
+            <input className="h-8 rounded border border-[var(--border)] px-2" data-dialog-initial-focus aria-label={crosslinkEdit.field === 'label' ? 'Nhãn đường nối' : 'Mã màu đường nối'} value={crosslinkEdit.value} onKeyDown={e => { if (e.key === 'Escape' && !e.nativeEvent.isComposing) { e.stopPropagation(); setCrosslinkEdit(null) } }} onChange={e => setCrosslinkEdit({ ...crosslinkEdit, value: e.target.value })} />
+            <button type="submit" className="rounded border px-3 py-1 disabled:opacity-50" disabled={!crosslinkColorValid}>Áp dụng</button>
+          </form>
+        </Modal>
+      )}
+
       {/* context menu */}
       {menu && <ContextMenu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
 
@@ -1893,11 +1915,7 @@ const MemoNodeRender = React.memo(function SceneNodeRender({ n, onNote, onUrl, o
   onCheckbox: (id: string) => void
 }) {
   const imageClipId = useId()
-  const shapeD = n.shape === 'rect'
-    ? `M ${n.box.x} ${n.box.y} h ${n.box.w} v ${n.box.h} h ${-n.box.w} Z`
-    : n.shape === 'pill'
-      ? pillPath(n.box)
-      : roundRectPath(n.box, Math.min(n.r, n.box.w / 2, n.box.h / 2))
+  const shapeD = nodeShapePath(n.box, n.shape, n.r)
   const anchor = n.textStyle.hAlign === 'center' ? 'middle' : n.textStyle.hAlign === 'right' ? 'end' : 'start'
   const tx = n.textStyle.hAlign === 'center' ? n.textArea.x + n.textArea.w / 2 : n.textStyle.hAlign === 'right' ? n.textArea.x + n.textArea.w : n.textArea.x
   const lineH = n.textStyle.sizePx
@@ -1969,7 +1987,10 @@ const EdgeLayer = React.memo(function EdgeLayer({ edges }: { edges: SceneEdge[] 
   return (
     <>
       {edges.map((e) => (
-        <path key={e.id} d={e.d} fill="none" stroke={e.color} strokeWidth={e.width} strokeLinecap="round" strokeDasharray={e.dash === 'dashed' ? '8 5' : e.dash === 'dotted' ? '2 4' : undefined} />
+        <React.Fragment key={e.id}>
+          <path d={e.d} fill="none" stroke={e.color} strokeWidth={e.width} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={e.dash === 'dashed' ? '8 5' : e.dash === 'dotted' ? '2 4' : undefined} />
+          {e.arrowEnd && <ArrowD d={e.d} end color={e.color} />}
+        </React.Fragment>
       ))}
     </>
   )
@@ -2044,7 +2065,7 @@ const ChevronLayer = React.memo(function ChevronLayer({
                   ? `M ${cx - 4} ${cy + 2} l 4 -4.5 l 4 4.5`
                   : `M ${cx - 2.5} ${cy - 4} l 5 4 l -5 4`)
           : (side === 'top'
-              ? `M ${cx - 4} ${cy + 2.5} l 4 -5 l 4 5`
+              ? `M ${cx - 4} ${cy - 2.5} l 4 5 l 4 -5`
               : side === 'bottom'
                 ? `M ${cx - 4} ${cy + 2} l 4 -4.5 l 4 4.5`
                 : `M ${cx - 4} ${cy - 2.5} l 4 5 l 4 -5`)
@@ -2085,18 +2106,8 @@ function IconPath({ id, x, y, size, color }: { id: string; x: number; y: number;
 }
 
 function ArrowD({ d, end, color }: { d: string; end?: boolean; color: string }) {
-  const nums = d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
-  const n = nums.length
-  const x2 = end ? nums[n - 2] : nums[0]
-  const y2 = end ? nums[n - 1] : nums[1]
-  const x1 = end ? nums[n - 4] : nums[2]
-  const y1 = end ? nums[n - 3] : nums[3]
-  if (Math.hypot(x2 - x1, y2 - y1) < 0.01) return null
-  const ang = Math.atan2(y2 - y1, x2 - x1)
-  const len = 9
-  const a1 = { x: x2 - len * Math.cos(ang - 0.45), y: y2 - len * Math.sin(ang - 0.45) }
-  const a2 = { x: x2 - len * Math.cos(ang + 0.45), y: y2 - len * Math.sin(ang + 0.45) }
-  return <path d={`M ${a1.x} ${a1.y} L ${x2} ${y2} L ${a2.x} ${a2.y}`} fill="none" stroke={color} strokeWidth={1.8} strokeLinecap="round" />
+  const tip = arrowShapePath(d, !!end)
+  return tip ? <path d={tip} fill="none" stroke={color} strokeWidth={1.8} strokeLinecap="round" /> : null
 }
 
 function ZoomHud({ camera, setCamera, fitAll }: { camera: { x: number; y: number; zoom: number }; setCamera: (c: { x: number; y: number; zoom: number }) => void; fitAll: () => void }) {
@@ -2377,12 +2388,18 @@ function DrawToolbar() {
 export interface MenuItem { label: string; onClick?: () => void; disabled?: boolean; danger?: boolean; sep?: boolean; hint?: string; group?: string; subtitle?: string; disabledReason?: string; menuId?: string }
 export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; items: MenuItem[]; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null)
-  useEffect(() => {
-    const box = ref.current?.getBoundingClientRect()
-    if (box && ref.current) {
-      ref.current.style.left = `${Math.max(8, Math.min(x, window.innerWidth - box.width - 8))}px`
-      ref.current.style.top = `${Math.max(8, Math.min(y, window.innerHeight - box.height - 8))}px`
-    }
+  useLayoutEffect(() => {
+    const menu = ref.current
+    if (!menu) return
+    const margin = 8
+    const anchorY = Math.max(margin, Math.min(y, window.innerHeight - margin))
+    const below = window.innerHeight - margin - anchorY
+    const above = anchorY - margin
+    const openAbove = menu.scrollHeight + 2 > below && above > below
+    menu.style.maxHeight = `${openAbove ? above : below}px`
+    const box = menu.getBoundingClientRect()
+    menu.style.left = `${Math.max(margin, Math.min(x, window.innerWidth - box.width - margin))}px`
+    menu.style.top = `${openAbove ? anchorY - box.height : anchorY}px`
   }, [x, y, items])
   useEffect(() => {
     const close = (e: MouseEvent) => {
@@ -2487,6 +2504,7 @@ function drawingHitsDisc(obj: DrawingObject, w: Pt, radius: number): boolean {
   if (obj.kind === 'rect' || obj.kind === 'line' || obj.kind === 'ellipse') {
     const [p1, p2] = [pts[0], pts[pts.length - 1]]
     if (obj.kind === 'line') return distPointToSegment(w, p1, p2) <= radius
+    if (drawingFillHit(obj, w)) return true
     const x = Math.min(p1.x, p2.x), y = Math.min(p1.y, p2.y)
     const ww = Math.abs(p2.x - p1.x), hh = Math.abs(p2.y - p1.y)
     if (obj.kind === 'rect') {
@@ -2513,10 +2531,6 @@ function drawingHitsDisc(obj: DrawingObject, w: Pt, radius: number): boolean {
     if (distPointToSegment(w, pts[i - 1], pts[i]) <= radius) return true
   }
   return false
-}
-function roundRectPath(b: { x: number; y: number; w: number; h: number }, r: number): string {
-  const rr = Math.max(0, Math.min(r, b.w / 2, b.h / 2))
-  return `M ${b.x + rr} ${b.y} h ${b.w - 2 * rr} a ${rr} ${rr} 0 0 1 ${rr} ${rr} v ${b.h - 2 * rr} a ${rr} ${rr} 0 0 1 ${-rr} ${rr} h ${-(b.w - 2 * rr)} a ${rr} ${rr} 0 0 1 ${-rr} ${-rr} v ${-(b.h - 2 * rr)} a ${rr} ${rr} 0 0 1 ${rr} ${-rr} Z`
 }
 function breadcrumb(doc: NonNullable<ReturnType<typeof useApp.getState>['doc']>, id: string): string {
   const t = doc.topics.find((x) => x.id === id)
@@ -2553,7 +2567,7 @@ function cmdBuildersDuplicateOnly(id: string) {
   const st = useApp.getState()
   if (!st.doc) return null
   let resolvedPos: { x: number; y: number } | undefined
-  if (st.doc.layout.kind === 'freeform') {
+  if (isManualLayout(st.doc.layout.kind)) {
     const b = buildScene(st.doc).layoutResult.pos.get(id)
     if (b) resolvedPos = { x: b.x, y: b.y }
   }

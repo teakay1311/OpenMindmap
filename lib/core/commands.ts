@@ -3,8 +3,8 @@
  * Mọi thay đổi nội dung CHỈ qua Command (LOCK-06, SRS 19.1).
  * Mỗi gesture hợp lệ = MỘT command; Undo khôi phục đầy đủ qua snapshot.
  * ============================================================ */
-import { ProjectDocV3, Topic, Crosslink, DrawingObject, Asset, LayoutSettings, ImageAttachment, IconAttachment, NumberingPolicy, TextStyleOverride, BoxStyleOverride, EdgeStyleOverride, BranchStyleOverride, uuid, stableSeed, newTopic } from './types'
-import { childrenOf, getTopic, descendantsOf, nextOrder, normalizeOrders, isDescendantOrSelf, cloneSubtree, crosslinksTouching, crosslinksWithin, subtreeSize } from './tree'
+import { ProjectDocV3, Topic, Crosslink, DrawingObject, Asset, LayoutSettings, ImageAttachment, IconAttachment, NumberingPolicy, TextStyleOverride, BoxStyleOverride, EdgeStyleOverride, BranchStyleOverride, uuid, stableSeed, newTopic, isManualLayout, assertDepthChange, topicDepths, assertUniqueTopicIds } from './types'
+import { buildIndex, idxChildren, childrenOf, getTopic, descendantsOf, nextOrder, normalizeOrders, isDescendantOrSelf, cloneSubtree, crosslinksTouching, crosslinksWithin, subtreeSize } from './tree'
 
 export type NodePropsPatch = Partial<Pick<Topic, 'checkbox' | 'url' | 'date' | 'numbering' | 'icon' | 'image' | 'notes' | 'branch_side'>>
 
@@ -73,19 +73,57 @@ export function makeChildTopic(doc: ProjectDocV3, parentId: string | null, text:
 }
 
 /* ---------- Áp command lên doc (đã clone) ---------- */
+function canChangeDepth(cmd: Command): boolean {
+  return cmd.type === 'addTopic' || cmd.type === 'addSubtree' || cmd.type === 'reparent' || cmd.type === 'duplicateSubtree'
+    || cmd.type === 'composite' && cmd.commands.some(canChangeDepth)
+}
 export function applyCommand(doc: ProjectDocV3, cmd: Command): ApplyResult {
   const focusIds: string[] = []
-  const res = applyInner(doc, cmd, focusIds)
+  const guarded = canChangeDepth(cmd)
+  const atomic = guarded || cmd.type === 'composite'
+  const target = atomic ? structuredClone(doc) : doc
+  const res = applyInner(target, atomic ? structuredClone(cmd) : cmd, focusIds)
   if (res.ok) {
+    if (guarded) {
+      try {
+        assertUniqueTopicIds(target.topics)
+        assertDepthChange(topicDepths(doc.topics, doc.central_topic_id), target)
+      } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
+    }
+    if (atomic) Object.assign(doc, target)
     doc.updated_at = new Date().toISOString()
     doc.document_revision += 1
   }
-  return { ...res, focusIds }
+  return { ...res, focusIds: res.ok ? focusIds : [] }
 }
 
 function touchProps(t: Topic, patch: NodePropsPatch) {
   Object.assign(t, patch)
   if (patch.image === null) t.image = null
+}
+
+export function deletionIds(doc: ProjectDocV3, ids: string[]): Set<string> {
+  const tree = buildIndex(doc)
+  const pending = ids.filter(id => id !== doc.central_topic_id && tree.byId.has(id))
+  const removed = new Set<string>()
+  for (let i = 0; i < pending.length; i++) {
+    const id = pending[i]
+    if (removed.has(id)) continue
+    removed.add(id)
+    for (const child of idxChildren(tree, id)) pending.push(child.id)
+  }
+  return removed
+}
+
+function pruneDeletedImages(doc: ProjectDocV3, removed: Set<string>) {
+  const candidates = new Set(doc.topics.filter(t => removed.has(t.id) && t.image).map(t => t.image!.asset_id))
+  pruneUnusedImages(doc, candidates, removed)
+}
+
+function pruneUnusedImages(doc: ProjectDocV3, candidates: Set<string>, removed?: Set<string>) {
+  if (!candidates.size) return
+  for (const t of doc.topics) if (!removed?.has(t.id) && t.image) candidates.delete(t.image.asset_id)
+  doc.assets = doc.assets.filter(a => !candidates.has(a.id))
 }
 
 function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyResult {
@@ -94,7 +132,6 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
       for (const c of cmd.commands) {
         const r = applyInner(doc, c, focusIds)
         if (!r.ok) return r
-        doc.document_revision += 1
       }
       return { ok: true, focusIds }
     case 'addTopic': {
@@ -119,6 +156,7 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
     case 'addSubtree': {
       const [root, ...rest] = cmd.topics
       if (!root || (cmd.rootParentId !== null && !getTopic(doc, cmd.rootParentId))) return { ok: false, error: 'Nhánh hoặc node đích không hợp lệ' }
+      const parent = cmd.rootParentId === null ? undefined : getTopic(doc, cmd.rootParentId)
       root.parent_id = cmd.rootParentId
       root.role = cmd.rootParentId === null ? 'floating' : 'normal'
       const incomingAssets = cmd.assets ?? []
@@ -133,6 +171,7 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
         childrenOf(doc, cmd.rootParentId).filter((s) => s.order >= idx).forEach((s) => { s.order += 1 })
         root.order = idx
       }
+      if (parent) parent.collapsed = false
       doc.topics.push(root, ...rest)
       doc.crosslinks.push(...(cmd.crosslinks ?? []))
       normalizeOrders(doc, cmd.rootParentId)
@@ -141,15 +180,9 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
       return { ok: true, focusIds }
     }
     case 'deleteTopics': {
-      const allIds = new Set<string>()
-      for (const id of cmd.ids) {
-        const t = getTopic(doc, id)
-        if (!t) continue
-        if (id === doc.central_topic_id) continue // không xóa Central (N35-09)
-        allIds.add(id)
-        descendantsOf(doc, id).forEach((d) => allIds.add(d.id))
-      }
+      const allIds = deletionIds(doc, cmd.ids)
       if (allIds.size === 0) return { ok: false, error: 'Không có node nào để xóa' }
+      pruneDeletedImages(doc, allIds)
       doc.topics = doc.topics.filter((t) => !allIds.has(t.id))
       doc.crosslinks = doc.crosslinks.filter((c) => !allIds.has(c.source) && !allIds.has(c.target))
       // orphan floating giữ nguyên (chúng có parent null); orphan normal được nối về null? không xảy ra vì xóa cả subtree
@@ -162,6 +195,7 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
       const parent = t.parent_id
       const kids = childrenOf(doc, t.id)
       const touched = doc.crosslinks.filter((c) => c.source === t.id || c.target === t.id)
+      pruneDeletedImages(doc, new Set([t.id]))
       doc.topics = doc.topics.filter((x) => x.id !== t.id)
       kids.forEach((k) => { k.parent_id = parent })
       // Giữ vị trí của node bị xóa cho các con: dựng mảng đích tường minh
@@ -270,15 +304,29 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
           return { ok: false, error: 'Tọa độ nổi không hợp lệ' }
         }
       }
+      const tree = buildIndex(doc)
+      const proposed = new Map(cmd.items.map(it => [it.id, it.newParentId]))
+      if (proposed.size !== cmd.items.length) return { ok: false, error: 'Node bị lặp trong lệnh chuyển cha' }
       for (const it of cmd.items) {
-        const t = getTopic(doc, it.id)
-        if (!t) continue
-        const err = validateReparent(doc, it.id, it.newParentId)
-        if (err) return { ok: false, error: err }
+        if (it.id === doc.central_topic_id) return { ok: false, error: 'Không thể chuyển Chủ đề trung tâm' }
+        if (!tree.byId.has(it.id)) continue
+        const seen = new Set([it.id])
+        let parent = it.newParentId
+        while (parent !== null) {
+          if (seen.has(parent)) return { ok: false, error: 'Không thể tạo vòng lặp cha–con' }
+          const topic = tree.byId.get(parent)
+          if (!topic) return { ok: false, error: 'Cha không tồn tại' }
+          seen.add(parent)
+          parent = proposed.has(parent) ? proposed.get(parent)! : topic.parent_id
+        }
       }
       for (const it of cmd.items) {
         const t = getTopic(doc, it.id)
         if (!t) continue
+        if (it.newParentId !== null && t.parent_id !== it.newParentId) {
+          const destination = tree.byId.get(it.newParentId)
+          if (destination) destination.collapsed = false
+        }
         t.parent_id = it.newParentId
         t.order = it.newOrder
         if (it.newParentId === null && t.role === 'normal') t.role = 'floating'
@@ -287,9 +335,8 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
           t.manual_position = { x: it.floatingPosition.x, y: it.floatingPosition.y }
         }
       }
-      const parents = new Set(cmd.items.map((i) => i.newParentId))
+      const parents = new Set(cmd.items.flatMap(({ oldParentId, newParentId }) => [oldParentId, newParentId]))
       parents.forEach((p) => normalizeOrders(doc, p))
-      cmd.items.forEach((i) => normalizeOrders(doc, i.oldParentId))
       return { ok: true, focusIds }
     }
     case 'moveFreeform': {
@@ -316,7 +363,7 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
       const revMap = new Map<string, string>()
       for (const [origId, newId] of idMap) revMap.set(newId, origId)
       const delta = { x: 40, y: 40 }
-      const isFreeform = doc.layout.kind === 'freeform'
+      const isFreeform = isManualLayout(doc.layout.kind)
       const shiftedTopics = topics.map((t, index) => {
         const origId = revMap.get(t.id)
         const basePos = t.manual_position ?? (isFreeform && origId ? cmd.resolvedPositions?.[origId] ?? null : null)
@@ -343,17 +390,23 @@ function applyInner(doc: ProjectDocV3, cmd: Command, focusIds: string[]): ApplyR
     case 'attachImage': {
       const t = getTopic(doc, cmd.id)
       if (!t) return { ok: false, error: 'Node không tồn tại' }
+      const previous = t.image?.asset_id
       const incoming = cmd.asset
       const existing = doc.assets.find(a => a.mime === incoming.mime && a.width === incoming.width
         && a.height === incoming.height && a.data_url === incoming.data_url)
       const asset = existing ?? (doc.assets.some(a => a.id === incoming.id) ? { ...incoming, id: uuid() } : incoming)
       if (!existing) doc.assets.push(asset)
       t.image = { ...cmd.after, asset_id: asset.id }
+      if (previous && previous !== asset.id) pruneUnusedImages(doc, new Set([previous]))
       return { ok: true, focusIds }
     }
     case 'removeImage': {
       const t = getTopic(doc, cmd.id)
-      if (t) t.image = null
+      if (t?.image) {
+        const previous = t.image.asset_id
+        t.image = null
+        pruneUnusedImages(doc, new Set([previous]))
+      }
       return { ok: true, focusIds }
     }
     case 'addDrawing': {
@@ -462,13 +515,18 @@ export const cmdBuilders = {
   },
   attachFloating(doc: ProjectDocV3, id: string, parentId: string, index: number | null = null): Command | null {
     const t = getTopic(doc, id)
-    if (!t || t.parent_id !== null) return null
-    return { type: 'reparent', items: [{ id, oldParentId: null, oldOrder: t.order, newParentId: parentId, newOrder: index ?? nextOrder(doc, parentId) }] }
+    if (!t || t.id === doc.central_topic_id || t.role !== 'floating' || t.parent_id !== null) return null
+    if (validateReparent(doc, id, parentId)) return null
+    const siblings = childrenOf(doc, parentId)
+    const position = index === null ? siblings.length : Math.max(0, Math.min(siblings.length, index))
+    siblings.splice(position, 0, t)
+    return { type: 'reparent', items: siblings.map((topic, newOrder) => ({ id: topic.id, oldParentId: topic.parent_id,
+      oldOrder: topic.order, newParentId: parentId, newOrder })) }
   },
   duplicateNodeOnly(doc: ProjectDocV3, id: string, resolvedPos?: { x: number; y: number }): Command | null {
     const t = getTopic(doc, id)
     if (!t || t.id === doc.central_topic_id || t.role === 'central') return null
-    const basePos = t.manual_position ?? (doc.layout.kind === 'freeform' ? resolvedPos ?? null : null)
+    const basePos = t.manual_position ?? (isManualLayout(doc.layout.kind) ? resolvedPos ?? null : null)
     const copy = newTopic({
       ...structuredClone(t),
       id: uuid(),
@@ -512,12 +570,14 @@ export const cmdBuilders = {
     const idx = sibs.findIndex((s) => s.id === id)
     const j = idx + dir
     if (idx < 0 || j < 0 || j >= sibs.length) return null
+    ;[sibs[idx], sibs[j]] = [sibs[j], sibs[idx]]
+    const offset = t.parent_id === null ? 1 : 0
     return {
       type: 'reparent',
-      items: [
-        { id: sibs[idx].id, oldParentId: t.parent_id, oldOrder: sibs[idx].order, newParentId: t.parent_id, newOrder: sibs[j].order },
-        { id: sibs[j].id, oldParentId: t.parent_id, oldOrder: sibs[j].order, newParentId: t.parent_id, newOrder: sibs[idx].order },
-      ],
+      items: sibs.map((sibling, order) => ({
+        id: sibling.id, oldParentId: t.parent_id, oldOrder: sibling.order,
+        newParentId: t.parent_id, newOrder: order + offset,
+      })),
     }
   },
 }

@@ -2,50 +2,20 @@
 
 import React, { useCallback, useEffect, useState } from 'react'
 import {
-  EXPECTED_LOCAL_ORIGIN,
+  EXPECTED_LOCAL_ORIGIN, WORKSPACE_TRANSFER_MAX_BYTES,
   WorkspaceTransferPackage,
   TransferJournalState,
-  exportWorkspaceReadonly,
+  prepareWorkspaceExport,
   validateTransferPackage,
   importWorkspaceTransactional,
   listExistingWorkspaceKeys,
   type TransferJournalHooks,
 } from '../lib/transfer/workspaceTransfer'
 import { download } from '../lib/io/exporters'
-import { isNativeMacOS } from '../lib/native/bridge'
-
-type TransferBridgeMsg = { ok?: boolean; code?: string; error?: string; journal?: TransferJournalState | null; path?: string }
-
-const pendingNativeCalls = new Map<string, (res: TransferBridgeMsg) => void>()
-
-if (typeof window !== 'undefined') {
-  ;(window as unknown as { __ommResolveNativeTransfer?: (env: { reqId: string; result: TransferBridgeMsg }) => void }).__ommResolveNativeTransfer = (env) => {
-    const resolve = pendingNativeCalls.get(env.reqId)
-    if (resolve) {
-      pendingNativeCalls.delete(env.reqId)
-      resolve(env.result)
-    }
-  }
-}
-
-function callNativeTransfer(payload: Record<string, unknown>): Promise<TransferBridgeMsg> {
-  const wk = (window as unknown as { webkit?: { messageHandlers?: { ommTransfer?: { postMessage: (msg: unknown) => void } } } }).webkit
-  if (!wk?.messageHandlers?.ommTransfer) {
-    return Promise.resolve({ ok: false, error: 'Chưa kết nối với cầu nối macOS.' })
-  }
-  const reqId = `tr-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      pendingNativeCalls.delete(reqId)
-      resolve({ ok: false, error: 'Quá thời gian phản hồi journal macOS.' })
-    }, 5000)
-    pendingNativeCalls.set(reqId, (res) => {
-      clearTimeout(timer)
-      resolve(res)
-    })
-    wk.messageHandlers!.ommTransfer!.postMessage({ ...payload, reqId })
-  })
-}
+import { isNativeMacOS, mountNativeBridge } from '../lib/native/bridge'
+import { callNativeTransfer, readTransferRecoveryProtection } from '../lib/native/transferBridge'
+import { registerMenuUiActions } from '../lib/core/menuCatalog'
+import { AboutDialog, GuideDialog, ShortcutsDialog } from './dialogs'
 
 export function TransferView() {
   const [role] = useState<'source' | 'target'>(() => {
@@ -54,11 +24,22 @@ export function TransferView() {
   })
   const [nativeMac] = useState<boolean>(() => isNativeMacOS())
   const [sourcePkg, setSourcePkg] = useState<WorkspaceTransferPackage | null>(null)
+  const [settingsChange, setSettingsChange] = useState<'omitted' | 'normalized' | null>(null)
   const [targetPkg, setTargetPkg] = useState<WorkspaceTransferPackage | null>(null)
+  const [rollbackOnly, setRollbackOnly] = useState(false)
   const [journal, setJournal] = useState<TransferJournalState | null>(null)
   const [existingCount, setExistingCount] = useState(0)
   const [status, setStatus] = useState<{ kind: 'idle' | 'busy' | 'ok' | 'error'; text: string }>({ kind: 'idle', text: '' })
   const [progress, setProgress] = useState<{ done: number; total: number } | null>(null)
+
+  const [guide, setGuide] = useState(false)
+  const [about, setAbout] = useState(false)
+  useEffect(() => {
+    if (!nativeMac) return
+    const unregister = registerMenuUiActions({ openGuide: () => setGuide(true), openAbout: () => setAbout(true), openTrash: () => {} })
+    const unmount = mountNativeBridge()
+    return () => { unmount(); unregister() }
+  }, [nativeMac])
 
   const refreshTargetState = useCallback(async () => {
     setExistingCount(listExistingWorkspaceKeys(window.localStorage).length)
@@ -71,16 +52,19 @@ export function TransferView() {
   useEffect(() => {
     let active = true
     if (role === 'source') {
-      void exportWorkspaceReadonly(window.localStorage, window.location.origin).then((pkg) => {
-        if (active) setSourcePkg(pkg)
-      })
+      void prepareWorkspaceExport(window.localStorage, window.location.origin, nativeMac ? readTransferRecoveryProtection : undefined).then(({ pkg, settingsChange }) => {
+        if (active) {
+          setSourcePkg(pkg)
+          setSettingsChange(settingsChange)
+        }
+      }).catch(error => { if (active) setStatus({ kind: 'error', text: String(error) }) })
     } else {
       void Promise.resolve().then(() => {
         if (active) void refreshTargetState()
       })
     }
     return () => { active = false }
-  }, [role, refreshTargetState])
+  }, [role, nativeMac, refreshTargetState])
 
   const handleSaveSourcePackage = async () => {
     if (!sourcePkg) return
@@ -97,20 +81,37 @@ export function TransferView() {
   }
 
   const handleSelectPackageFile = async (file: File) => {
-    const text = await file.text()
-    const check = await validateTransferPackage(text, window.location.origin === EXPECTED_LOCAL_ORIGIN ? EXPECTED_LOCAL_ORIGIN : window.location.origin)
-    if (!check.ok) {
-      setTargetPkg(null)
-      setStatus({ kind: 'error', text: check.message })
+    setTargetPkg(null)
+    setRollbackOnly(false)
+    if (file.size > WORKSPACE_TRANSFER_MAX_BYTES) {
+      setStatus({ kind: 'error', text: 'Gói chuyển dữ liệu vượt giới hạn dung lượng.' })
       return
     }
-    setTargetPkg(check.pkg)
-    setStatus({ kind: 'idle', text: `Đã kiểm tra SHA-256 hợp lệ: ${check.pkg.summary.projects} dự án, ${check.pkg.summary.journals} bản nháp, ${check.pkg.summary.trashCount} thùng rác.` })
+    setStatus({ kind: 'busy', text: 'Đang xác minh gói chuyển dữ liệu…' })
+    try {
+      const check = await validateTransferPackage(await file.text(), window.location.origin)
+      if (!check.ok) {
+        if (check.rollbackPackage && nativeMac) {
+          const state = (await callNativeTransfer({ action: 'getState' })).journal
+          if (state && (state.version === 2 || state.version === 3 || state.version === 4) && state.status === 'in_progress' && !state.blockedKey
+            && state.packageSha256 === check.rollbackPackage.digestSha256 && state.totalKeys === check.rollbackPackage.entries.length) {
+            setTargetPkg(check.rollbackPackage)
+            setRollbackOnly(true)
+          }
+        }
+        setStatus({ kind: 'error', text: check.message })
+        return
+      }
+      setTargetPkg(check.pkg)
+      setStatus({ kind: 'idle', text: `Đã kiểm tra SHA-256 hợp lệ: ${check.pkg.summary.projects} dự án, ${check.pkg.summary.journals} bản nháp, ${check.pkg.summary.trashCount} thùng rác.` })
+    } catch (error) {
+      setStatus({ kind: 'error', text: String(error) })
+    }
   }
 
   const handleRunImport = async () => {
     if (!targetPkg || status.kind === 'busy') return
-    setStatus({ kind: 'busy', text: 'Đang nạp và xác minh SHA-256 từng khóa dữ liệu…' })
+    setStatus({ kind: 'busy', text: rollbackOnly ? 'Đang xác minh và hoàn tác phiên chuyển…' : 'Đang nạp và xác minh SHA-256 từng khóa dữ liệu…' })
     setProgress({ done: 0, total: targetPkg.entries.length })
 
     const packageSha256 = targetPkg.digestSha256
@@ -131,16 +132,21 @@ export function TransferView() {
       prepareKey: intent => nativeJournalWrite('prepareKey', intent),
       markKey: intent => nativeJournalWrite('markKey', intent),
       prepareRollback: (transferId, pending) => nativeJournalWrite('prepareRollback', { transferId, ...pending }),
+      recordRollbackKey: (transferId, key, phase) => nativeJournalWrite('recordRollbackKey', { transferId, key, phase }),
       prepareFinalFlag: transferId => nativeJournalWrite('prepareFinalFlag', { transferId }),
       complete: transferId => nativeJournalWrite('complete', { transferId }),
       rollback: (transferId, reason) => nativeJournalWrite('rollback', { transferId, reason }),
     }
 
     try {
-      const result = await importWorkspaceTransactional(targetPkg, window.localStorage, hooks, {
+      const input = rollbackOnly ? { rollbackPackage: targetPkg, expectedOrigin: window.location.origin } : targetPkg
+      const result = await importWorkspaceTransactional(input, window.localStorage, hooks, {
+        expectedOrigin: window.location.origin,
         onProgress: (done, total) => setProgress({ done, total }),
       })
-      setStatus({ kind: result.ok || result.verifiedComplete ? 'ok' : 'error', text: result.message })
+      const rollbackFinished = rollbackOnly && result.rolledBackKeys !== undefined
+      if (rollbackFinished) setTargetPkg(null)
+      setStatus({ kind: result.ok || result.verifiedComplete || rollbackFinished ? 'ok' : 'error', text: result.message })
     } catch (error) {
       setStatus({ kind: 'error', text: `Chưa xác nhận được việc chuyển dữ liệu: ${error instanceof Error ? error.message : String(error)}. Hãy thử lại với cùng gói.` })
     } finally {
@@ -184,6 +190,10 @@ export function TransferView() {
                 <p className="mt-2 text-[12px] text-[var(--text3)]">Đang đọc dữ liệu cục bộ dưới khóa ghi an toàn…</p>
               )}
             </div>
+            {settingsChange && <p className="text-[12.5px] text-[var(--text2)]">
+              {settingsChange === 'omitted' ? 'Cài đặt nguồn không đọc được. Máy đích sẽ dùng cài đặt mặc định.'
+                : 'Máy đích sẽ dùng giá trị mặc định cho các cài đặt nguồn không hợp lệ.'}
+            </p>}
             <button
               type="button"
               disabled={!sourcePkg || sourcePkg.summary.totalEntries === 0}
@@ -212,7 +222,8 @@ export function TransferView() {
                 accept=".json"
                 className="hidden"
                 onChange={(e) => {
-                  const f = e.target.files?.[0]
+                  const f = e.currentTarget.files?.[0]
+                  e.currentTarget.value = ''
                   if (f) void handleSelectPackageFile(f)
                 }}
               />
@@ -236,7 +247,7 @@ export function TransferView() {
                 onClick={() => void handleRunImport()}
                 className="h-10 rounded-lg bg-[var(--accent)] px-4 text-[13px] font-medium text-[var(--onAccent)] hover:bg-[var(--accentStrong)] disabled:opacity-40"
               >
-                {journal?.status === 'in_progress' ? 'Tiếp tục chuyển dữ liệu' : 'Bắt đầu chuyển dữ liệu'}
+                {rollbackOnly ? 'Hoàn tác phiên chuyển' : journal?.status === 'in_progress' ? 'Tiếp tục chuyển dữ liệu' : 'Bắt đầu chuyển dữ liệu'}
               </button>
               {status.kind === 'ok' && nativeMac && journal?.status === 'completed' && (
                 <button
@@ -265,7 +276,12 @@ export function TransferView() {
             {status.text}
           </div>
         )}
-      </div>
+        {nativeMac && <>
+        <GuideDialog open={guide} onClose={() => setGuide(false)} />
+        <AboutDialog open={about} onClose={() => setAbout(false)} />
+        <ShortcutsDialog />
+      </>}
+    </div>
     </main>
   )
 }
