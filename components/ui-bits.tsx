@@ -40,7 +40,7 @@ export function TextInput(props: React.InputHTMLAttributes<HTMLInputElement>) {
 }
 
 /** Number input: Enter/blur commit hợp lệ; invalid giữ editor; Esc phục hồi */
-export function NumberInput({ value, onCommit, min, max, step = 1, unit, disabled, width = '72px', hint, 'aria-label': ariaLabel }: {
+export function NumberInput({ value, onCommit, min, max, step = 1, unit, disabled, width = '72px', hint, emptyLabel = '—', 'aria-label': ariaLabel }: {
   value: number | null
   onCommit: (v: number | null) => void
   min?: number
@@ -50,12 +50,13 @@ export function NumberInput({ value, onCommit, min, max, step = 1, unit, disable
   disabled?: boolean
   width?: string
   hint?: string
+  emptyLabel?: string
   'aria-label'?: string
 }) {
   const ctx = useContext(FieldContext)
   const [draft, setDraft] = useState<string | null>(null) // null = không đang sửa → hiển thị value
   const cancelBlur = useRef(false)
-  const initial = value === null ? '—' : String(Math.round(value * 100) / 100)
+  const initial = value === null ? emptyLabel : String(Math.round(value * 100) / 100)
   const shown = draft ?? initial
   const commit = () => {
     if (cancelBlur.current || draft === null) return
@@ -74,6 +75,7 @@ export function NumberInput({ value, onCommit, min, max, step = 1, unit, disable
     <span className="inline-flex items-center" title={hint}>
       <input
         value={shown}
+        placeholder={emptyLabel}
         step={step}
         disabled={disabled}
         aria-label={ariaLabel}

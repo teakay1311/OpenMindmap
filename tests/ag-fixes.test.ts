@@ -57,6 +57,7 @@ Object.assign(globalThis, {
     addEventListener() {},
     removeEventListener() {},
     visibilityState: 'visible',
+    querySelector: () => null,
     createElement: () => ({
       width: 8,
       height: 8,
@@ -141,6 +142,8 @@ async function seed() {
     toasts: [],
     _autosaveTimer: null,
     _journalTimer: null,
+    _notesJournalReconciliations: [],
+    _notesSaveVerification: null,
   })
   return doc
 }
@@ -999,4 +1002,898 @@ test('R8 V3 schema and Project JSON both accept zero branch gap', async () => {
       expect(parseProjectJSON(raw).doc.layout.branch_gap).toBe(gap)
     }
   }
+})
+
+// Regression coverage for the 13 independently verified Antigravity findings.
+import { effectiveSaveStatus, hasUnsaved } from '../lib/store'
+import { prepareOPML, exportMarkdown, exportSVG, analyzeExport, exportPDF, MAX_PDF_PAGES, type ExportOptions } from '../lib/io/exporters'
+import { parseMarkdown } from '../lib/io/importers'
+import { buildMenuStateSnapshot } from '../lib/core/menuCatalog'
+import { mountNativeBridge } from '../lib/native/bridge'
+const verifiedOptions: ExportOptions = {
+  format: 'svg', scope: 'entire', visibility: 'includeCollapsed', includeDrawings: true,
+  excludedDrawingIds: [], background: 'white', autoFit: true, paddingPercent: 'auto',
+  pngScale: 2, pdfPaper: 'a4', pdfOrientation: 'portrait', pdfMode: 'multipage', fileName: 'fixture',
+}
+
+test.each(['title', 'notes'] as const)('AG13-1 manual Save applies %s once and preserves linked data', async field => {
+  const source = app.getState().doc!
+  source.crosslinks.push({ id: 'linked', source: 'child1', target: 'child2', label: 'original', arrow_end: true })
+  source.topics[2].notes = 'Other note'
+  const other = structuredClone(source.topics[2])
+  const links = structuredClone(source.crosslinks)
+  app.getState().startEdit('child1', field)
+  app.getState().updateDraft('Nội dung vừa nhập')
+  expect(effectiveSaveStatus(app.getState())).toBe('dirty')
+  expect(buildMenuStateSnapshot('test', app.getState()).saveStatus).toBe('dirty')
+  const result = await app.getState().saveNow()
+  expect(result).toMatchObject({ kind: 'saved', stillDirty: false })
+  const now = app.getState()
+  expect(now.editor).toBeNull()
+  expect(now.doc!.topics[1][field === 'title' ? 'text' : 'notes']).toBe('Nội dung vừa nhập')
+  expect(JSON.parse(memory.get(K.project(source.project_id))!).topics[1][field === 'title' ? 'text' : 'notes']).toBe('Nội dung vừa nhập')
+  expect(now.doc!.topics[2]).toEqual(other)
+  expect(now.doc!.crosslinks).toEqual(links)
+  expect(now.past).toHaveLength(1)
+  expect(hasUnsaved(now)).toBe(false)
+  await now.saveNow()
+  expect(app.getState().past).toHaveLength(1)
+  app.getState().undo()
+  expect(app.getState().doc!.topics[1][field === 'title' ? 'text' : 'notes']).toBe(source.topics[1][field === 'title' ? 'text' : 'notes'])
+  app.getState().redo()
+  expect(app.getState().doc!.topics[1][field === 'title' ? 'text' : 'notes']).toBe('Nội dung vừa nhập')
+})
+
+test('AG13-1 autosave keeps an active draft; composition is dirty even before text changes', async () => {
+  app.getState().startEdit('child1', 'notes')
+  const session = app.getState().editor!.sessionId
+  app.getState().setEditorComposing(session, true)
+  expect(hasUnsaved(app.getState())).toBe(true)
+  expect((await app.getState().saveNow()).kind).toBe('cancelled')
+  expect(app.getState().editor?.sessionId).toBe(session)
+  app.getState().setEditorComposing(session, false)
+  app.getState().updateDraft('Pending note')
+  expect(await app.getState().saveNow(true)).toMatchObject({ kind: 'saved', stillDirty: true })
+  expect(app.getState().doc!.topics[1].notes).toBeNull()
+  expect(app.getState().editor?.draft).toBe('Pending note')
+  for (const status of ['saving', 'error', 'conflict'] as const) {
+    app.setState({ saveStatus: status })
+    expect(effectiveSaveStatus(app.getState())).toBe(status)
+  }
+})
+
+test.each(['payload', 'metadata'] as const)('AG13-1 %s write failure retains committed RAM and retries without extra history', async stage => {
+  const id = app.getState().doc!.project_id
+  app.getState().startEdit('child1', 'title'); app.getState().updateDraft('Retry title')
+  failKey = stage === 'payload' ? K.project(id) : K.registry
+  expect((await app.getState().saveNow()).kind).toBe('error')
+  expect(app.getState().doc!.topics[1].text).toBe('Retry title')
+  expect(app.getState().saveStatus).toBe('error')
+  if (stage === 'metadata') expect(app.getState().persistedRaw).toBe(memory.get(K.project(id))!)
+  failKey = ''
+  expect(await app.getState().saveNow()).toMatchObject({ kind: 'saved', stillDirty: false })
+  expect(app.getState().past).toHaveLength(1)
+})
+
+test('AG13-1 an in-flight save does not consume a newer editor session', async () => {
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  app.getState().startEdit('child1', 'title'); app.getState().updateDraft('Snapshot')
+  const saving = app.getState().saveNow()
+  app.getState().startEdit('child2', 'notes'); app.getState().updateDraft('Later draft')
+  const session = app.getState().editor!.sessionId
+  release()
+  expect(await saving).toMatchObject({ kind: 'saved', stillDirty: true })
+  expect(app.getState().editor?.sessionId).toBe(session)
+  expect(app.getState().editor?.draft).toBe('Later draft')
+  expect(app.getState().doc!.topics[2].notes).toBeNull()
+  expect(effectiveSaveStatus(app.getState())).toBe('dirty')
+})
+
+test('AG13-1 a queued second manual save commits once, serializes new content, and a stale save cannot update a new project', async () => {
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  app.getState().startEdit('child1', 'title'); app.getState().updateDraft('First')
+  const first = app.getState().saveNow()
+  app.getState().startEdit('child2', 'notes'); app.getState().updateDraft('Second')
+  const second = app.getState().saveNow()
+  release(); await first
+  expect(await second).toMatchObject({ kind: 'saved', stillDirty: false })
+  expect(app.getState().past).toHaveLength(2)
+  const id = app.getState().doc!.project_id
+  expect(JSON.parse(memory.get(K.project(id))!).topics[2].notes).toBe('Second')
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  app.getState().startEdit('child1', 'title'); app.getState().updateDraft('Old project')
+  const stale = app.getState().saveNow()
+  const next = newProjectDoc('New project')
+  app.setState({ doc: next, generation: app.getState().generation + 1, persistedRaw: null, saveStatus: 'clean' })
+  release(); expect((await stale).kind).toBe('cancelled')
+  expect(app.getState().doc).toBe(next)
+  expect(app.getState().saveStatus).toBe('clean')
+  expect(app.getState().persistedRaw).toBeNull()
+})
+
+test('AG13-2 OPML strips invalid XML characters only from serialized fields and keeps empty-title subtrees', () => {
+  const doc = app.getState().doc!
+  doc.name = '\u0000Name'
+  doc.topics[1].text = '\u000b\ud800'
+  doc.topics[1].notes = 'Việt 😀\t\r\n\u000c\ufffe\uffff'
+  doc.topics[1].checkbox = false
+  doc.topics.push(newTopic({ id: 'nested', parent_id: 'child1', text: 'Keep subtree' }))
+  const before = JSON.stringify(doc)
+  const prepared = prepareOPML(doc, verifiedOptions)
+  expect(prepared.removedCharacters).toBe(6)
+  expect(prepared.affectedFields).toBe(3)
+  expect(prepared.emptyTitles).toBe(1)
+  expect(prepared.xml).toContain('text=""')
+  expect(prepared.xml).toContain('Việt 😀&#9;&#13;&#10;')
+  expect(exportOPML(doc, verifiedOptions)).toBe(prepared.xml)
+  const parsed = parseOPML(prepared.xml).roots
+  expect(parsed[0].children[0].text).toBe('')
+  expect(parsed[0].children[0].children[0].text).toBe('Keep subtree')
+  expect(parsed[0].children[0].checked).toBe(false)
+  expect(JSON.stringify(doc)).toBe(before)
+  const branch = prepareOPML(doc, { ...verifiedOptions, scope: 'branch', scopeRootId: 'child2' })
+  expect(branch.removedCharacters).toBe(1) // head title remains in scoped output
+  doc.topics[1].collapsed = true
+  doc.topics[3].notes = '\u0000hidden'
+  const visible = prepareOPML(doc, { ...verifiedOptions, visibility: 'visibleOnly' })
+  expect(visible.xml).not.toContain('Keep subtree')
+  expect(visible.removedCharacters).toBe(6)
+})
+
+test('AG13-3 PDF accepts 64 pages, rejects 65 and extreme bounds before rasterization', async () => {
+  const scene = buildScene(app.getState().doc!)
+  scene.nodes = []; scene.crosslinks = []
+  scene.bounds = { x: 0, y: 0, w: 793 * 8, h: 1122 * 8 }
+  expect(MAX_PDF_PAGES).toBe(64)
+  expect(planPdfMultipage(scene, verifiedOptions, 0)).toMatchObject({ ok: true, pageCount: 64 })
+  scene.bounds = { x: 0, y: 0, w: 793 * 65, h: 100 }
+  expect(planPdfMultipage(scene, verifiedOptions, 0).ok).toBe(false)
+  await expect(exportPDF(scene, verifiedOptions, 0)).rejects.toThrow('64')
+  for (const width of [1e300, Infinity, NaN, -1, 0]) {
+    scene.bounds.w = width
+    expect(planPdfMultipage(scene, verifiedOptions, 0).ok).toBe(false)
+  }
+  scene.bounds = { x: 0, y: 0, w: 200, h: 100 }
+  for (const pdfPaper of ['a4', 'a3'] as const) for (const pdfOrientation of ['portrait', 'landscape'] as const) {
+    expect(planPdfMultipage(scene, { ...verifiedOptions, pdfPaper, pdfOrientation }, 10)).toMatchObject({ ok: true, pageCount: 1 })
+  }
+})
+
+test('AG13-4 numbering obeys inheritance, explicit none and local-only overrides', () => {
+  const doc = app.getState().doc!
+  const root = doc.topics[0], child = doc.topics[1]
+  doc.topics.push(newTopic({ id: 'grand', parent_id: child.id, text: 'Grand' }))
+  for (const inherited of [false, true]) {
+    root.numbering = { format: 'decimal', apply_to_subtree: inherited }
+    for (const own of [null, ...(['none', 'alpha', 'dotted', 'decimal'] as const).flatMap(format => [false, true].map(apply_to_subtree => ({ format, apply_to_subtree })))]) {
+      child.numbering = own
+      const before = JSON.stringify(doc)
+      const scene = buildScene(doc, { includeCollapsed: true })
+      const number = (id: string) => scene.byId.get(id)?.numbering?.text ?? null
+      const current = own ? own.format : inherited ? 'decimal' : 'none'
+      const descendant = own?.apply_to_subtree ? current : inherited ? 'decimal' : 'none'
+      expect(number(root.id)).toBeNull()
+      expect(number(child.id) !== null).toBe(current !== 'none')
+      expect(number('grand') !== null).toBe(descendant !== 'none')
+      if (current === 'alpha') expect(number(child.id)).toContain('A')
+      const svg = sceneToSVG(scene, { background: 'white', padding: 0 })
+      if (current === 'alpha') expect(svg).toContain('A.')
+      expect(JSON.stringify(doc)).toBe(before)
+    }
+  }
+  doc.topics.push(newTopic({ id: 'float', role: 'floating', parent_id: null, text: 'Float', numbering: { format: 'alpha', apply_to_subtree: false } }), newTopic({ id: 'fchild', parent_id: 'float', text: 'F child' }))
+  expect(buildScene(doc).byId.get('float')?.numbering).toBeUndefined()
+  expect(buildScene(doc).byId.get('fchild')?.numbering).toBeUndefined()
+})
+
+test('AG13-5 Markdown notes stay exact across three roundtrips, including blank whitespace and legacy markers', () => {
+  const doc = app.getState().doc!
+  const samples = ['Line 1\n  Indented\n\nLine 3', '\n\n  code\n\tcode\n   \n\n', '  all indented\n    more', 'A\r\nB\rC', '<!-- mindmap-note:end -->', '   ', '\t\n\t']
+  for (const original of samples) {
+    doc.topics[0].notes = original; doc.topics[1].notes = original
+    for (let i = 0; i < 3; i++) {
+      const parsed = parseMarkdown(exportMarkdown(doc, verifiedOptions)).roots
+      expect(parsed[0].notes).toBe(original)
+      expect(parsed[0].children[0].notes).toBe(original)
+      doc.topics[0].notes = parsed[0].notes; doc.topics[1].notes = parsed[0].children[0].notes
+    }
+  }
+  expect(parseMarkdown('# Root\n- Child\n  <!-- mindmap-note:start topic-path="0.0" -->\n  Old note\n  <!-- mindmap-note:end -->\n').roots[0].children[0].notes).toBe('Old note')
+})
+
+test('AG13-6/10 export options keep canonical bounds; exclusion is reversible and leaves all linked source data unchanged', () => {
+  const doc = app.getState().doc!
+  doc.drawings.push({ id: 'far', kind: 'pen', points: [{ x: 20000, y: 20000 }, { x: 20100, y: 20100 }], color: '#ff0000', width_world: 2, opacity: 1, layer_order: 0 })
+  const before = JSON.stringify(doc)
+  const all = analyzeExport(doc, verifiedOptions)
+  const off = analyzeExport(doc, { ...verifiedOptions, autoFit: false })
+  expect(exportSVG(all.scene, verifiedOptions, all.padding)).toBe(exportSVG(off.scene, verifiedOptions, off.padding))
+  expect(planPdfMultipage(all.scene, verifiedOptions, all.padding).ok).toBe(false)
+  const excluded = analyzeExport(doc, { ...verifiedOptions, excludedDrawingIds: ['far', 'far'] })
+  expect(excluded.scene.bounds.w).toBeLessThan(all.scene.bounds.w)
+  expect(excluded.outliers.some(o => o.id === 'far')).toBe(true)
+  expect(planPdfMultipage(excluded.scene, verifiedOptions, excluded.padding).ok).toBe(true)
+  expect(analyzeExport(doc, verifiedOptions).scene.bounds).toEqual(all.scene.bounds)
+  expect(JSON.stringify(doc)).toBe(before)
+})
+
+// P1: completed notes IME must remain recoverable without one more keystroke.
+import { collectRecoveryCandidates, auxiliaryKeyForWrite, type DraftJournalRecord } from '../lib/storage/projects'
+import { withStorageWrite } from '../lib/storage/persistence'
+import { cancelNativeClose, commitAndFlushNativeClose, discardAndPrepareNativeClose, finalizeNativeCleanClose, hasUnsaved, effectiveSaveStatus, inspectNativeCloseState, type NotesCompositionTarget } from '../lib/store'
+
+function beginNotesIME(): NotesCompositionTarget {
+  app.getState().startEdit('child1', 'notes')
+  const st = app.getState(), editor = st.editor!
+  st.setEditorComposing(editor.sessionId, true)
+  return { projectId: st.doc!.project_id, generation: st.generation, sessionId: editor.sessionId, nodeId: editor.nodeId }
+}
+function notesJournalKey(id: string): string {
+  const epoch = JSON.parse(memory.get(K.registry) ?? '[]').find((row: { id: string }) => row.id === id)?.storageEpoch
+  const doc = JSON.parse(memory.get(K.project(id))!)
+  return auxiliaryKeyForWrite('journal', doc, epoch) ?? K.journal(id)
+}
+async function waitNotesJournal(text: string, key = notesJournalKey(app.getState().doc!.project_id)): Promise<DraftJournalRecord> {
+  const deadline = Date.now() + 1800
+  while (Date.now() < deadline) {
+    const raw = memory.get(key)
+    if (raw && JSON.parse(raw).draft_text === text) {
+      await withStorageWrite(() => {})
+      return JSON.parse(memory.get(key)!)
+    }
+    await Bun.sleep(25)
+  }
+  throw new Error(`Journal did not reach ${JSON.stringify(text)}; actual=${memory.get(key)}`)
+}
+async function linkedNotesFixture() {
+  const doc = app.getState().doc!
+  const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=='
+  doc.assets.push({ id: 'ime-image', mime: 'image/png', width: 1, height: 1, hash: 'ime-image-hash', data_url: image })
+  doc.topics[1].image = { asset_id: 'ime-image', fit: 'contain', placement: 'above' }
+  doc.topics[1].checkbox = false
+  doc.topics[1].style.text = { italic: true }
+  doc.topics.push(newTopic({ id: 'ime-leaf', parent_id: 'child1', text: 'Linked leaf' }))
+  doc.crosslinks.push({ id: 'ime-link', source: 'ime-leaf', target: 'child2', label: 'Keep link', arrow_end: true })
+  const raw = JSON.stringify(doc)
+  memory.set(K.project(doc.project_id), raw)
+  app.setState({ persistedRaw: raw, savedHash: simpleHash(raw) })
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  expect(await app.getState().openProject(doc.project_id)).toBe(true)
+  return structuredClone(app.getState().doc!)
+}
+const finalIMENote = '**Ghi chú tiếng Việt**\n\n  Thụt lề\n- [x] hoàn tất 😀'
+
+test.each(['leave', 'native'] as const)('P2 reverted notes reconcile the owned journal after cancelling %s', async route => {
+  const source = await linkedNotesFixture(), raw = memory.get(K.project(source.project_id))!
+  app.getState().startEdit('child1', 'notes')
+  app.getState().updateDraft('Old intermediate note'); await waitNotesJournal('Old intermediate note')
+  const target = beginNotesIME()
+  let moving: Promise<boolean> | undefined
+  if (route === 'leave') moving = app.getState().createProject('Do not leave')
+  else expect(inspectNativeCloseState('p2-cancel').decision).toBe('confirm-dirty')
+  expect(app.getState().finishNotesComposition(target, '')).toBe(true)
+  if (route === 'leave') { await app.getState().chooseLeave('cancel'); expect(await moving).toBe(false) }
+  else cancelNativeClose('p2-cancel')
+  await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(memory.get(notesJournalKey(source.project_id))).toBeUndefined()
+  expect(collectRecoveryCandidates().filter(c => c.kind === 'draft')).toHaveLength(0)
+  expect(hasUnsaved(app.getState())).toBe(false)
+  expect(app.getState().doc).toEqual(source)
+  expect(memory.get(K.project(source.project_id))).toBe(raw)
+  expect(app.getState().past).toHaveLength(0)
+  if (route === 'native') {
+    expect(inspectNativeCloseState('p2-clean').decision).toBe('allow-clean')
+    expect((await finalizeNativeCleanClose('p2-clean')).ok).toBe(true)
+  }
+})
+
+async function prepareRevertedNotes(unsaved = false) {
+  const source = await linkedNotesFixture()
+  if (unsaved) expect(app.getState().dispatch({ type: 'setProps', id: 'child1', before: { notes: null }, after: { notes: 'Unsaved base' } }, 'Existing edit')).toBe(true)
+  app.getState().startEdit('child1', 'notes')
+  const base = app.getState().editor!.baseText
+  app.getState().updateDraft('Old intermediate note'); await waitNotesJournal('Old intermediate note')
+  const key = notesJournalKey(source.project_id), journal = memory.get(key)!
+  const target = beginNotesIME()
+  return { source, base, key, journal, target, finish: () => app.getState().finishNotesComposition(target, base) }
+}
+
+test('P2 transition failure resumes a reverted notes reconciliation without another input', async () => {
+  const f = await prepareRevertedNotes()
+  const moving = app.getState().openProject('does-not-exist')
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  const choice = app.getState().chooseLeave('discard')
+  f.finish()
+  expect(memory.get(f.key)).toBe(f.journal)
+  release(); await choice; expect(await moving).toBe(false)
+  await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(memory.get(f.key)).toBeUndefined()
+  expect(hasUnsaved(app.getState())).toBe(false)
+})
+
+test.each(['commit', 'cancel', 'new-editor'] as const)('P2 pending reconciliation survives %s without false clean', async mode => {
+  const f = await prepareRevertedNotes()
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  try {
+    f.finish()
+    if (mode === 'cancel') app.getState().cancelEdit()
+    else expect(app.getState().commitEdit()).toBe(true)
+    expect(app.getState().editor).toBeNull()
+    expect(effectiveSaveStatus(app.getState())).toBe('dirty')
+    expect(inspectNativeCloseState('p2-pending-close').decision).toBe('confirm-dirty')
+    cancelNativeClose('p2-pending-close')
+    if (mode === 'new-editor') {
+      app.getState().startEdit('child2', 'notes'); app.getState().updateDraft('New session note')
+      const next = { ...JSON.parse(f.journal), editor_session_id: app.getState().editor!.sessionId, node_id: 'child2', draft_text: 'New session note' }
+      memory.set(f.key, JSON.stringify(next))
+    }
+    release(); await withStorageWrite(() => {}); await Bun.sleep(10)
+    if (mode === 'new-editor') {
+      expect(JSON.parse(memory.get(f.key)!).draft_text).toBe('New session note')
+      expect(app.getState().editor?.draft).toBe('New session note')
+    } else {
+      expect(memory.get(f.key)).toBeUndefined(); expect(hasUnsaved(app.getState())).toBe(false)
+    }
+  } finally { release() }
+})
+
+test.each(['input', 'composition', 'generation', 'project', 'epoch'] as const)('P2 late reconciliation cannot erase data after %s changes', async mode => {
+  const f = await prepareRevertedNotes()
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  try {
+    f.finish()
+    if (mode === 'input') app.getState().updateDraft('Latest input')
+    if (mode === 'composition') app.getState().setEditorComposing(f.target.sessionId, true)
+    if (mode === 'generation') app.setState({ generation: app.getState().generation + 1 })
+    if (mode === 'project') app.setState({ doc: newProjectDoc('Other project') })
+    if (mode === 'epoch') {
+      const rows = JSON.parse(memory.get(K.registry)!)
+      memory.set(K.registry, JSON.stringify(rows.map((m: { id: string }) => m.id === f.source.project_id ? { ...m, storageEpoch: 'new-epoch' } : m)))
+    }
+    release(); await withStorageWrite(() => {}); await Bun.sleep(10)
+    expect(memory.get(f.key)).toBe(f.journal)
+    expect(app.getState().toasts.some(t => t.text === 'Chưa đồng bộ được bản nháp')).toBe(false)
+  } finally { release() }
+})
+
+test.each(['save', 'native-close'] as const)('P2 a new editor can %s while an older cleanup waits', async mode => {
+  const f = await prepareRevertedNotes()
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  try {
+    f.finish(); expect(app.getState().commitEdit()).toBe(true)
+    app.getState().startEdit('child2', 'notes'); app.getState().updateDraft('Newest committed note')
+    if (mode === 'native-close') expect(inspectNativeCloseState('p2-new-session-save').decision).toBe('confirm-dirty')
+    const saving = mode === 'save' ? app.getState().saveNow() : commitAndFlushNativeClose('p2-new-session-save')
+    release()
+    const result = await saving
+    if ('kind' in result) expect(result.kind).toBe('saved')
+    else expect(result.ok).toBe(true)
+    expect(JSON.parse(memory.get(K.project(f.source.project_id))!).topics.find((t: { id: string }) => t.id === 'child2').notes).toBe('Newest committed note')
+    expect(memory.get(f.key)).toBeUndefined()
+    expect(hasUnsaved(app.getState())).toBe(false)
+    expect(app.getState().past).toHaveLength(1)
+  } finally { release(); cancelNativeClose('p2-new-session-save') }
+})
+
+test.each(['absent', 'foreign', 'malformed', 'malformed-owned', 'disabled'] as const)('P2 reverted notes preserve ownership with %s journal', async mode => {
+  const f = await prepareRevertedNotes()
+  if (mode === 'absent') memory.delete(f.key)
+  if (mode === 'foreign') memory.set(f.key, JSON.stringify({ ...JSON.parse(f.journal), editor_session_id: 'someone-else' }))
+  if (mode === 'malformed') memory.set(f.key, '{broken')
+  if (mode === 'malformed-owned') { const broken = JSON.parse(f.journal); delete broken.draft_text; memory.set(f.key, JSON.stringify(broken)) }
+  if (mode === 'disabled') app.setState({ settings: { ...app.getState().settings, draftJournalEnabled: false } })
+  const before = memory.get(f.key)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(memory.get(f.key)).toBe(mode === 'disabled' ? undefined : before)
+  expect(hasUnsaved(app.getState())).toBe(false)
+})
+
+test.each(['before-remove', 'silent-remove', 'remove-reply-lost', 'readback'] as const)('P2 reconciliation retries %s without recreating the journal', async mode => {
+  const f = await prepareRevertedNotes()
+  const erase = localStorage.removeItem, read = localStorage.getItem
+  let removed = false
+  localStorage.removeItem = key => {
+    if (key === f.key && mode === 'silent-remove') return
+    if (key === f.key && mode === 'before-remove') throw Error('TEST_REMOVE')
+    erase(key)
+    if (key === f.key) { removed = true; if (mode === 'remove-reply-lost') throw Error('TEST_ACK') }
+  }
+  localStorage.getItem = key => { if (key === f.key && removed && mode === 'readback') throw Error('TEST_READBACK'); return read(key) }
+  try {
+    f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+    expect(effectiveSaveStatus(app.getState())).toBe('error')
+    expect(hasUnsaved(app.getState())).toBe(true)
+    expect(memory.get(f.key)).toBe(mode === 'before-remove' || mode === 'silent-remove' ? f.journal : undefined)
+  } finally { localStorage.removeItem = erase; localStorage.getItem = read }
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(memory.get(f.key)).toBeUndefined(); expect(hasUnsaved(app.getState())).toBe(false)
+  expect(app.getState().doc).toEqual(f.source); expect(app.getState().past).toHaveLength(0)
+})
+
+test.each(['success', 'payload', 'metadata', 'metadata-reply-lost'] as const)('P2 unsaved base waits for a verified save and retries %s', async stage => {
+  const f = await prepareRevertedNotes(true)
+  const before = structuredClone(app.getState().doc), history = [...app.getState().past]
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(app.getState()._notesJournalReconciliations[0]?.phase).toBe('waiting-save')
+  expect(memory.get(f.key)).toBe(f.journal)
+  expect(app.getState().commitEdit()).toBe(true)
+  await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(memory.get(f.key)).toBe(f.journal)
+  const write = localStorage.setItem
+  localStorage.setItem = (key, value) => {
+    if ((stage === 'payload' && key === K.project(f.source.project_id)) || (stage.startsWith('metadata') && key === K.registry)) {
+      if (stage === 'metadata-reply-lost') write(key, value)
+      throw Error('TEST_SAVE_STAGE')
+    }
+    write(key, value)
+  }
+  try {
+    const result = await app.getState().saveNow()
+    expect(result.kind).toBe(stage === 'success' ? 'saved' : 'error')
+    if (stage !== 'success') expect(memory.get(f.key)).toBe(f.journal)
+  } finally { localStorage.setItem = write }
+  if (stage !== 'success') expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(memory.get(f.key)).toBeUndefined()
+  expect(JSON.parse(memory.get(K.project(f.source.project_id))!)).toEqual(before)
+  expect(app.getState().past).toEqual(history)
+  expect(hasUnsaved(app.getState())).toBe(false)
+})
+
+for (const newerInput of [false, true]) test(`P2 autosave settles a deferred journal without hiding newer input=${newerInput}`, async () => {
+  const f = await prepareRevertedNotes(true), history = [...app.getState().past]
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  try {
+    f.finish()
+    app.setState({ settings: { ...app.getState().settings, autosaveEnabled: true, autosaveIntervalMs: 5 } })
+    app.getState().scheduleAutosave()
+    await Bun.sleep(20)
+    expect(app.getState().saveStatus).toBe('saving')
+    if (newerInput) app.getState().updateDraft('Latest after autosave started')
+    release(); await withStorageWrite(() => {}); await Bun.sleep(20)
+    expect(JSON.parse(memory.get(K.project(f.source.project_id))!).topics.find((t: { id: string }) => t.id === 'child1').notes).toBe(f.base)
+    expect(app.getState().past).toEqual(history)
+    if (newerInput) {
+      expect(hasUnsaved(app.getState())).toBe(true)
+      expect(app.getState().editor?.draft).toBe('Latest after autosave started')
+      await waitNotesJournal('Latest after autosave started')
+    } else {
+      expect(memory.get(f.key)).toBeUndefined(); expect(hasUnsaved(app.getState())).toBe(false)
+      expect(app.getState().editor?.draft).toBe(f.base)
+    }
+  } finally { release() }
+})
+
+for (const previous of [null, 'Old note']) test(`P1 IME journal replaces ${previous === null ? 'absent' : 'old'} draft atomically`, async () => {
+  const source = app.getState().doc!, id = source.project_id
+  app.getState().startEdit('child1', 'notes')
+  if (previous) { app.getState().updateDraft(previous); await waitNotesJournal(previous) }
+  const target = beginNotesIME()
+  app.getState().updateDraft('Ghi chu')
+  const observed: { draft: string; composing?: boolean }[] = []
+  const unsubscribe = app.subscribe(st => { if (st.editor) observed.push(st.editor) })
+  expect(app.getState().finishNotesComposition(target, finalIMENote)).toBe(true)
+  unsubscribe()
+  expect(observed.every(editor => editor.draft === finalIMENote && editor.composing === false)).toBe(true)
+  const journal = await waitNotesJournal(finalIMENote)
+  expect(journal).toMatchObject({ project_id: id, node_id: 'child1', field: 'notes', editor_session_id: target.sessionId, base_document_revision: source.document_revision, base_field_value: '' })
+  expect(app.getState().past).toHaveLength(0)
+  expect(JSON.stringify(app.getState().doc)).toBe(JSON.stringify(source))
+})
+
+test('P1 IME no final onChange, following input, duplicate end and repeated compositions use the newest text', async () => {
+  const first = beginNotesIME()
+  expect(app.getState().finishNotesComposition(first, 'final without onChange')).toBe(true)
+  app.getState().updateDraft('following input')
+  expect(app.getState().finishNotesComposition(first, 'stale duplicate end')).toBe(false)
+  expect(app.getState().editor?.draft).toBe('following input')
+  const next = beginNotesIME()
+  app.getState().updateDraft('intermediate')
+  expect(app.getState().finishNotesComposition(next, finalIMENote)).toBe(true)
+  await waitNotesJournal(finalIMENote)
+})
+
+test.each(['project', 'generation', 'session', 'node', 'field'] as const)('P1 IME rejects stale %s identity', async mismatch => {
+  const target = beginNotesIME()
+  const bad = { ...target }
+  if (mismatch === 'project') bad.projectId = 'other'
+  if (mismatch === 'generation') bad.generation++
+  if (mismatch === 'session') bad.sessionId = 'other'
+  if (mismatch === 'node') bad.nodeId = 'child2'
+  if (mismatch === 'field') app.setState({ editor: { ...app.getState().editor!, field: 'title' } })
+  const editor = app.getState().editor
+  expect(app.getState().finishNotesComposition(bad, 'must not enter new editor')).toBe(false)
+  expect(app.getState().editor).toBe(editor)
+  expect(app.getState()._journalTimer).toBeNull()
+})
+
+test.each(['cancel', 'commit', 'new-session'] as const)('P1 IME timer cannot recreate a journal after %s', async action => {
+  const target = beginNotesIME()
+  app.getState().finishNotesComposition(target, finalIMENote)
+  if (action === 'commit') {
+    expect((await app.getState().saveNow()).kind).toBe('saved')
+  } else {
+    app.getState().cancelEdit()
+    if (action === 'new-session') {
+      app.getState().startEdit('child2', 'notes');app.getState().updateDraft('new session')
+      await waitNotesJournal('new session')
+    }
+  }
+  await Bun.sleep(550);await withStorageWrite(() => {})
+  const raw = memory.get(K.journal(target.projectId))
+  if (action === 'new-session') expect(JSON.parse(raw!).node_id).toBe('child2')
+  else expect(raw).toBeUndefined()
+})
+
+test.each(['cancel', 'save', 'discard'] as const)('P1 IME finishing during leave prompt respects %s', async choice => {
+  const source = app.getState().doc!, target = beginNotesIME()
+  app.getState().updateDraft('before prompt')
+  const moving = app.getState().createProject('Next project')
+  expect(app.getState().leavePrompt).not.toBeNull()
+  expect(app.getState().finishNotesComposition(target, finalIMENote)).toBe(true)
+  await Bun.sleep(550);await withStorageWrite(() => {})
+  expect(memory.get(K.journal(source.project_id))).toBeUndefined()
+  await app.getState().chooseLeave(choice)
+  expect(await moving).toBe(choice !== 'cancel')
+  if (choice === 'cancel') {
+    expect(app.getState().editor?.draft).toBe(finalIMENote)
+    await waitNotesJournal(finalIMENote)
+  } else {
+    expect(app.getState().editor).toBeNull()
+    expect(JSON.parse(memory.get(K.project(source.project_id))!).topics[1].notes).toBe(choice === 'save' ? finalIMENote : null)
+    await Bun.sleep(550);await withStorageWrite(() => {})
+    expect(memory.get(K.journal(source.project_id))).toBeUndefined()
+  }
+})
+
+test('P1 IME finishing while a transition waits for a lock resumes journal only after failure', async () => {
+  const target = beginNotesIME()
+  const moving = app.getState().openProject('missing-project')
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  const decision = app.getState().chooseLeave('discard')
+  expect(app.getState().transitionBusy).toBe(true)
+  app.getState().finishNotesComposition(target, finalIMENote)
+  await Bun.sleep(550)
+  expect(memory.get(K.journal(target.projectId))).toBeUndefined()
+  release();await decision;expect(await moving).toBe(false)
+  expect(app.getState().editor?.draft).toBe(finalIMENote)
+  await waitNotesJournal(finalIMENote)
+})
+
+test.each(['cancel', 'failure'] as const)('P1 IME native close %s keeps completion and rearms a missing timer', async outcome => {
+  const target = beginNotesIME()
+  expect(inspectNativeCloseState('ime-close').decision).toBe('confirm-dirty')
+  expect(app.getState().finishNotesComposition(target, finalIMENote)).toBe(true)
+  expect(app.getState()._journalTimer).toBeNull()
+  if (outcome === 'cancel') cancelNativeClose('ime-close')
+  else expect((await commitAndFlushNativeClose('ime-close')).ok).toBe(false)
+  expect(app.getState().editor?.draft).toBe(finalIMENote)
+  await waitNotesJournal(finalIMENote)
+  expect(inspectNativeCloseState('ime-close-retry').decision).toBe('confirm-dirty')
+  expect((await commitAndFlushNativeClose('ime-close-retry')).ok).toBe(true)
+  expect(JSON.parse(memory.get(K.project(target.projectId))!).topics[1].notes).toBe(finalIMENote)
+})
+
+for (const previous of [null, 'Old note']) for (const asCopy of [false, true]) test(`P1 IME recovery ${asCopy ? 'copy' : 'in place'}, prior journal ${previous !== null}`, async () => {
+  const source = await linkedNotesFixture(), raw = memory.get(K.project(source.project_id))!
+  app.getState().startEdit('child1', 'notes')
+  if (previous) { app.getState().updateDraft(previous); await waitNotesJournal(previous) }
+  const target = beginNotesIME();app.getState().finishNotesComposition(target, finalIMENote)
+  await waitNotesJournal(finalIMENote)
+  app.setState({ editor: null, saveStatus: 'clean' }) // lost RAM; no blur/commit/save
+  const candidates = collectRecoveryCandidates()
+  expect(candidates).toHaveLength(1);expect(candidates[0].draft?.draft_text).toBe(finalIMENote)
+  app.setState({ recovery: { open: true, candidates } })
+  expect(await app.getState().applyRecovery(0, asCopy)).toBe(true)
+  const recovered = app.getState().doc!
+  expect(recovered.topics).toEqual(source.topics.map(t => t.id === 'child1' ? { ...t, notes: finalIMENote } : t))
+  expect(recovered.crosslinks).toEqual(source.crosslinks);expect(recovered.assets).toEqual(source.assets)
+  expect(recovered.drawings).toEqual(source.drawings);expect(recovered.layout).toEqual(source.layout)
+  expect(recovered.document_revision).toBe(source.document_revision + 1)
+  if (asCopy) { expect(recovered.project_id).not.toBe(source.project_id);expect(memory.get(K.project(source.project_id))).toBe(raw) }
+  else expect(recovered.project_id).toBe(source.project_id)
+  expect(memory.get(notesJournalKey(source.project_id))).toBeUndefined()
+})
+
+for (const asCopy of [false, true]) for (const stage of ['payload', 'metadata', 'metadata-reply-lost'] as const) test(`P1 IME recovery retries ${stage}, copy=${asCopy} without another ID or revision`, async () => {
+  const source = await linkedNotesFixture(), sourceRaw = memory.get(K.project(source.project_id))!
+  const target = beginNotesIME();app.getState().finishNotesComposition(target, finalIMENote);await waitNotesJournal(finalIMENote)
+  app.setState({ editor: null, saveStatus: 'clean' })
+  const candidates = collectRecoveryCandidates(), journal = memory.get(notesJournalKey(source.project_id))!
+  app.setState({ recovery: { open: true, candidates } })
+  let destination = '', attemptedRaw = '', blocked = false
+  const write = localStorage.setItem
+  localStorage.setItem = (key, value) => {
+    if (key.startsWith('omm.project.')) { destination = key; attemptedRaw = value; if (stage === 'payload') { blocked = true;throw Error('TEST_PAYLOAD') } }
+    if (key === K.registry && stage !== 'payload') {
+      blocked = true
+      if (stage === 'metadata-reply-lost') write(key, value)
+      throw Error('TEST_METADATA')
+    }
+    write(key, value)
+  }
+  try { expect(await app.getState().applyRecovery(0, asCopy)).toBe(false) }
+  finally { localStorage.setItem = write }
+  expect(blocked).toBe(true);expect(destination).not.toBe('')
+  expect(memory.get(notesJournalKey(source.project_id))).toBe(journal)
+  expect(app.getState().recovery.candidates).toEqual(candidates)
+  if (stage === 'payload') expect(memory.get(destination)).toBe(asCopy ? undefined : sourceRaw)
+  else expect(memory.get(destination)).toBe(attemptedRaw)
+  const retried = app.getState().applyRecovery(0, asCopy)
+  if (app.getState().leavePrompt) await app.getState().chooseLeave('discard')
+  expect(await retried).toBe(true)
+  const recovered = app.getState().doc!, candidate = JSON.parse(attemptedRaw)
+  expect(recovered.project_id).toBe(candidate.project_id)
+  expect(recovered.document_revision).toBe(candidate.document_revision)
+  expect(recovered.updated_at).toBe(candidate.updated_at)
+  expect(memory.get(destination)).toBe(attemptedRaw)
+  expect([...memory.keys()].filter(k => k.startsWith('omm.project.'))).toHaveLength(asCopy ? 2 : 1)
+  expect(recovered.topics[1].notes).toBe(finalIMENote)
+  expect(recovered.crosslinks).toEqual(source.crosslinks);expect(recovered.assets).toEqual(source.assets)
+  expect(memory.get(notesJournalKey(source.project_id))).toBeUndefined()
+  if (asCopy) expect(memory.get(K.project(source.project_id))).toBe(sourceRaw)
+})
+
+test.each(['disabled', 'quota'] as const)('P1 IME %s keeps RAM and avoids unsafe journal writes', async mode => {
+  const target = beginNotesIME()
+  if (mode === 'disabled') app.setState({ settings: { ...app.getState().settings, draftJournalEnabled: false } })
+  else failKey = K.journal(target.projectId)
+  app.getState().finishNotesComposition(target, finalIMENote)
+  await Bun.sleep(550);await withStorageWrite(() => {})
+  expect(app.getState().editor?.draft).toBe(finalIMENote)
+  expect(memory.get(K.journal(target.projectId))).toBeUndefined()
+  failKey = ''
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(app.getState().doc!.topics[1].notes).toBe(finalIMENote)
+  expect(app.getState().past).toHaveLength(1)
+  app.getState().undo();expect(app.getState().doc!.topics[1].notes).toBeNull()
+  app.getState().redo();expect(app.getState().doc!.topics[1].notes).toBe(finalIMENote)
+})
+
+// Regression coverage for the three remaining journal/native review findings.
+test('JR3 native snapshot settles after delayed journal reconciliation', async () => {
+  const f = await prepareRevertedNotes(), published: ReturnType<typeof buildMenuStateSnapshot>[] = []
+  const win = window as unknown as Record<string, unknown>
+  const oldWebkit = win.webkit, oldObserver = globalThis.MutationObserver
+  win.webkit = { messageHandlers: { ommMenuState: { postMessage: (snap: ReturnType<typeof buildMenuStateSnapshot>) => published.push(snap) } } }
+  globalThis.MutationObserver = class { observe() {} disconnect() {} } as unknown as typeof MutationObserver
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  const unmount = mountNativeBridge()
+  try {
+    f.finish(); await Bun.sleep(40)
+    expect(published.at(-1)?.dirty).toBe(true)
+    release(); await withStorageWrite(() => {}); await Bun.sleep(50)
+    const actual = buildMenuStateSnapshot(published[0].viewSession)
+    expect(published.at(-1)).toEqual(actual)
+    expect(actual.dirty).toBe(false)
+  } finally { release(); unmount(); win.webkit = oldWebkit; globalThis.MutationObserver = oldObserver }
+})
+
+test.each(['cancel', 'input-cancel'] as const)('JR3 metadata failure retains the journal through %s until verified save', async action => {
+  const f = await prepareRevertedNotes(true)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  failKey = K.registry
+  expect((await app.getState().saveNow(true)).kind).toBe('error')
+  expect(memory.get(f.key)).toBe(f.journal)
+  failKey = ''
+  if (action === 'input-cancel') app.getState().updateDraft('New uncommitted input')
+  app.getState().cancelEdit()
+  await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(memory.get(f.key)).toBe(f.journal)
+  expect(app.getState().saveStatus).toBe('error')
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(memory.get(f.key)).toBeUndefined()
+  expect(hasUnsaved(app.getState())).toBe(false)
+})
+
+test('JR3 Undo during detached cleanup leaves no obsolete recovery after save', async () => {
+  const f = await prepareRevertedNotes(true)
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  try {
+    f.finish(); expect(app.getState().commitEdit()).toBe(true)
+    app.getState().undo()
+    release(); await withStorageWrite(() => {}); await Bun.sleep(10)
+    expect(await app.getState().saveNow()).toMatchObject({ kind: 'saved', stillDirty: false })
+    expect(memory.get(f.key)).toBeUndefined()
+    expect(collectRecoveryCandidates()).toHaveLength(0)
+    expect(app.getState().doc!.topics.find(t => t.id === 'child1')?.notes).toBeNull()
+  } finally { release() }
+})
+
+test.each(['blur', 'new-session', 'input-journal-cancel'] as const)('JR3 incomplete metadata survives %s and retries without history changes', async action => {
+  const f = await prepareRevertedNotes(true)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  failKey = K.registry
+  expect((await app.getState().saveNow(true)).kind).toBe('error'); failKey = ''
+  const proof = app.getState()._notesSaveVerification, history = [...app.getState().past]
+  let expected = f.journal
+  if (action === 'input-journal-cancel') {
+    app.getState().updateDraft('Later journaled input'); await waitNotesJournal('Later journaled input')
+    expected = memory.get(f.key)!
+    app.getState().cancelEdit()
+  } else {
+    expect(app.getState().commitEdit()).toBe(true)
+    if (action === 'new-session') app.getState().startEdit('child2', 'notes')
+  }
+  await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(memory.get(f.key)).toBe(expected)
+  expect(app.getState()._notesSaveVerification).toEqual(proof)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(memory.get(f.key)).toBeUndefined()
+  expect(app.getState()._notesSaveVerification).toBeNull()
+  expect(app.getState().past).toEqual(history)
+})
+
+test.each(['undo-redo', 'deleted-node'] as const)('JR3 detached ownership survives %s until a verified snapshot', async action => {
+  const f = await prepareRevertedNotes(true)
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  try {
+    f.finish(); app.getState().commitEdit()
+    if (action === 'undo-redo') { app.getState().undo(); app.getState().redo() }
+    else expect(app.getState().dispatch({ type: 'deleteTopics', ids: ['child1'] }, 'Existing delete')).toBe(true)
+    const expected = structuredClone(app.getState().doc), history = [...app.getState().past]
+    release(); await withStorageWrite(() => {}); await Bun.sleep(10)
+    expect(memory.get(f.key)).toBe(f.journal)
+    expect(await app.getState().saveNow()).toMatchObject({ kind: 'saved', stillDirty: false })
+    expect(memory.get(f.key)).toBeUndefined()
+    expect(app.getState().doc).toEqual(expected); expect(app.getState().past).toEqual(history)
+    expect(collectRecoveryCandidates()).toHaveLength(0)
+  } finally { release() }
+})
+
+test.each(['absent', 'different-raw'] as const)('JR3 bound journal %s settles without adopting changed bytes', async mode => {
+  const f = await prepareRevertedNotes(true)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  app.getState().commitEdit(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(app.getState()._notesJournalReconciliations[0]?.journal).toEqual({ key: f.key, raw: f.journal })
+  const replacement = JSON.stringify({ ...JSON.parse(f.journal), draft_text: 'Unverified replacement with same session' })
+  if (mode === 'absent') memory.delete(f.key)
+  else memory.set(f.key, replacement)
+  expect(await app.getState().saveNow()).toMatchObject({ kind: 'saved', stillDirty: false })
+  expect(memory.get(f.key)).toBe(mode === 'absent' ? undefined : replacement)
+  expect(app.getState()._notesJournalReconciliations).toHaveLength(0)
+  expect(hasUnsaved(app.getState())).toBe(false)
+})
+
+test('JR3 an older save snapshot cannot settle cleanup for a newer document', async () => {
+  const f = await prepareRevertedNotes(true)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10); app.getState().commitEdit()
+  await withStorageWrite(() => {}); await Bun.sleep(10)
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  try {
+    const saving = app.getState().saveNow()
+    app.getState().undo()
+    release()
+    expect(await saving).toMatchObject({ kind: 'saved', stillDirty: true })
+    expect(memory.get(f.key)).toBe(f.journal)
+    expect(app.getState()._notesJournalReconciliations[0]?.phase).toBe('waiting-save')
+    expect(await app.getState().saveNow()).toMatchObject({ kind: 'saved', stillDirty: false })
+    expect(memory.get(f.key)).toBeUndefined();expect(hasUnsaved(app.getState())).toBe(false)
+  } finally { release() }
+})
+
+test.each(['discard', 'cancel', 'dismiss-recovery'] as const)('JR3 explicit %s has distinct semantics after failed metadata', async action => {
+  const f = await prepareRevertedNotes(true)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  failKey = K.registry; expect((await app.getState().saveNow(true)).kind).toBe('error');failKey = ''
+  const proof = app.getState()._notesSaveVerification
+  if (action === 'dismiss-recovery') {
+    app.setState({ recovery: { open: true, candidates: collectRecoveryCandidates() } })
+    await app.getState().dismissRecovery(0)
+    expect(memory.get(f.key)).toBeUndefined()
+    expect(app.getState()._notesJournalReconciliations).toHaveLength(0)
+    expect(app.getState()._notesSaveVerification).toEqual(proof)
+    expect(hasUnsaved(app.getState())).toBe(true)
+    expect((await app.getState().saveNow()).kind).toBe('saved')
+    return
+  }
+  const moving = app.getState().createProject('Explicit choice')
+  await app.getState().chooseLeave(action)
+  expect(await moving).toBe(action === 'discard')
+  if (action === 'discard') {
+    expect(memory.get(f.key)).toBeUndefined();expect(app.getState()._notesSaveVerification).toBeNull()
+  } else {
+    await withStorageWrite(() => {});await Bun.sleep(10)
+    expect(memory.get(f.key)).toBe(f.journal);expect(app.getState()._notesSaveVerification).toEqual(proof)
+  }
+})
+
+test('JR3 lost metadata acknowledgement cannot be cleared by Cancel or an absent journal', async () => {
+  const f = await prepareRevertedNotes(true)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  const write = localStorage.setItem
+  localStorage.setItem = (key, value) => { write(key, value); if (key === K.registry) throw Error('TEST_LOST_METADATA_ACK') }
+  try { expect((await app.getState().saveNow(true)).kind).toBe('error') }
+  finally { localStorage.setItem = write }
+  const proof = app.getState()._notesSaveVerification
+  expect(proof).not.toBeNull()
+  app.getState().cancelEdit(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(memory.get(f.key)).toBe(f.journal)
+  memory.delete(f.key)
+  app.getState().startEdit('child2', 'notes'); app.getState().cancelEdit()
+  await withStorageWrite(() => {}); await Bun.sleep(10)
+  expect(app.getState()._notesSaveVerification).toEqual(proof)
+  expect(hasUnsaved(app.getState())).toBe(true)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(app.getState()._notesSaveVerification).toBeNull()
+  expect(memory.get(f.key)).toBeUndefined()
+})
+
+test('JR3 a cancelled old save cannot clear a newer verification identity', async () => {
+  const f = await prepareRevertedNotes(true)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  try {
+    const saving = app.getState().saveNow()
+    const doc = newProjectDoc('New identity'), generation = app.getState().generation + 1
+    const proof = { id: 'new-verification', projectId: doc.project_id, generation, raw: JSON.stringify(doc) }
+    app.setState({ doc, generation, persistedRaw: null, editor: null, saveStatus: 'saving', _notesSaveVerification: proof, _notesJournalReconciliations: [] })
+    release(); expect((await saving).kind).toBe('cancelled')
+    expect(app.getState()._notesSaveVerification).toEqual(proof)
+    expect(app.getState().saveStatus).toBe('saving')
+  } finally { release() }
+})
+
+test('JR3 completing an older task cannot publish clean over a newer draft', async () => {
+  const f = await prepareRevertedNotes(), published: ReturnType<typeof buildMenuStateSnapshot>[] = []
+  const win = window as unknown as Record<string, unknown>, oldWebkit = win.webkit, oldObserver = globalThis.MutationObserver
+  win.webkit = { messageHandlers: { ommMenuState: { postMessage: (snap: ReturnType<typeof buildMenuStateSnapshot>) => published.push(snap) } } }
+  globalThis.MutationObserver = class { observe() {} disconnect() {} } as unknown as typeof MutationObserver
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  const unmount = mountNativeBridge()
+  try {
+    f.finish(); app.getState().commitEdit()
+    app.getState().startEdit('child2', 'notes'); app.getState().updateDraft('Latest native draft')
+    await Bun.sleep(40)
+    release(); await withStorageWrite(() => {}); await Bun.sleep(50)
+    expect(published.at(-1)?.dirty).toBe(true)
+    expect(published.at(-1)?.saveStatus).toBe('dirty')
+    expect(app.getState().editor?.draft).toBe('Latest native draft')
+  } finally { release(); unmount(); win.webkit = oldWebkit; globalThis.MutationObserver = oldObserver }
+})
+
+test.each(['reload', 'native-save', 'native-discard'] as const)('JR3 %s handles the incomplete verification explicitly', async action => {
+  const f = await prepareRevertedNotes(true)
+  f.finish(); await withStorageWrite(() => {}); await Bun.sleep(10)
+  failKey = K.registry; expect((await app.getState().saveNow(true)).kind).toBe('error'); failKey = ''
+  if (action === 'reload') {
+    expect(await app.getState().resolveConflictReload()).toBe(true)
+  } else {
+    expect(inspectNativeCloseState('jr3-incomplete-close').decision).toBe('confirm-dirty')
+    const result = action === 'native-save' ? await commitAndFlushNativeClose('jr3-incomplete-close') : await discardAndPrepareNativeClose('jr3-incomplete-close')
+    expect(result.ok).toBe(true)
+  }
+  expect(memory.get(f.key)).toBeUndefined()
+  expect(app.getState()._notesSaveVerification).toBeNull()
+  expect(app.getState().doc!.topics.find(t => t.id === 'child1')!.notes).toBe(f.base)
+  if (action !== 'native-discard') expect(JSON.parse(memory.get(K.registry)!).find((m: { id: string }) => m.id === f.source.project_id).revision).toBe(app.getState().doc!.document_revision)
+})
+
+test('JR3 a formatted saved document reconciles without rewriting or becoming dirty', async () => {
+  const source = await linkedNotesFixture(), raw = JSON.stringify(source, null, 2)
+  memory.set(K.project(source.project_id), raw)
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  expect(await app.getState().openProject(source.project_id)).toBe(true)
+  const f = beginNotesIME()
+  app.getState().updateDraft('Transient note');await waitNotesJournal('Transient note')
+  app.getState().finishNotesComposition(f, '')
+  await withStorageWrite(() => {});await Bun.sleep(10)
+  expect(memory.get(notesJournalKey(source.project_id))).toBeUndefined()
+  expect(memory.get(K.project(source.project_id))).toBe(raw)
+  expect(app.getState().doc).toEqual(source)
+  expect(hasUnsaved(app.getState())).toBe(false)
+  expect(app.getState().past).toHaveLength(0)
 })

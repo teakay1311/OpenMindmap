@@ -7,8 +7,8 @@
 'use client'
 import { readImage } from '../lib/io/images'
 
-import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { useApp } from '../lib/store'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useApp, type NotesCompositionTarget } from '../lib/store'
 import { DEFAULT_TOPIC_FONT, resolveStyle } from '../lib/core/style'
 import { buildScene, makeSizeOf } from '../lib/scene/scene'
 import { getTopic, childrenOf, descendantsOf } from '../lib/core/tree'
@@ -125,12 +125,14 @@ function ContentTab({ id }: { id: string }) {
   const editor = useApp((s) => s.editor)
   const t = getTopic(doc, id)
   const [notePreview, setNotePreview] = useState(false)
+  const notesComposition = useRef<NotesCompositionTarget | null>(null)
   // Commit-on-unmount: khi ContentTab unmount (đổi node/đổi tab/đóng Inspector)
   // textarea bị remove KHÔNG kịp blur (trình duyệt không bắn blur khi remove
   // element đang focus) => bản nháp note mất. Cleanup đọc state tươi và commit
   // nếu editor notes của CHÍNH node này còn mở. (Trước F-1, canvas textarea
   // từng giữ bản nháp một cách tình cờ — đã bỏ.)
   useEffect(() => () => {
+    notesComposition.current = null
     const st = useApp.getState()
     if (st.editor && st.editor.field === 'notes' && st.editor.nodeId === id) st.commitEdit()
   }, [id])
@@ -152,6 +154,18 @@ function ContentTab({ id }: { id: string }) {
               autoFocus value={editor!.draft}
               aria-label="Nội dung ghi chú Markdown"
               onChange={(e) => useApp.getState().updateDraft(e.target.value)}
+              onCompositionStart={() => {
+                const st = useApp.getState(), live = st.editor
+                if (!st.doc || st.doc.project_id !== doc.project_id || live?.sessionId !== editor!.sessionId
+                  || live.field !== 'notes' || live.nodeId !== id) return
+                notesComposition.current = { projectId: st.doc.project_id, generation: st.generation, sessionId: live.sessionId, nodeId: id }
+                st.setEditorComposing(live.sessionId, true)
+              }}
+              onCompositionEnd={(e) => {
+                const target = notesComposition.current
+                notesComposition.current = null
+                if (target) useApp.getState().finishNotesComposition(target, e.currentTarget.value)
+              }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing) return
                 if (e.key === 'Escape') { e.stopPropagation(); useApp.getState().cancelEdit() }
@@ -189,20 +203,21 @@ function ContentTab({ id }: { id: string }) {
         <TextInput type="date" aria-label="Ngày (ISO yyyy-mm-dd)" value={t.date ?? ''} onChange={(e) => dispatch({ type: 'setProps', id, before: { date: t.date }, after: { date: e.target.value || null } }, 'Đặt ngày')} />
       </Field>
       <Field label="Liên kết (http/https/mailto)">
-        <UrlField url={t.url ?? null} onChange={(v) => dispatch({ type: 'setProps', id, before: { url: t.url }, after: { url: v } }, 'Liên kết')} />
+        <UrlField key={`${doc.project_id}:${id}`} url={t.url ?? null} onChange={(v) => dispatch({ type: 'setProps', id, before: { url: t.url }, after: { url: v } }, 'Liên kết')} />
         {validTopicUrl(t.url) && <a href={validTopicUrl(t.url) ?? undefined} target="_blank" rel="noopener noreferrer" className="mt-1 inline-block text-[11.5px] text-[var(--accent)] underline">Mở liên kết ↗</a>}
       </Field>
       <SectionTitle title="Đánh số" />
       <Field label="Đánh số nhánh con">
-        <SelectField<NumberingFormat>
-          value={(t.numbering?.format ?? 'none') as NumberingFormat}
+        <SelectField<NumberingFormat | 'inherit'>
+          value={t.numbering?.format ?? 'inherit'}
           options={[
+            { value: 'inherit', label: 'Kế thừa' },
             { value: 'none', label: 'Không đánh số' },
             { value: 'decimal', label: '1. 2. 3.' },
             { value: 'dotted', label: '1.1, 1.2 (phân cấp)' },
             { value: 'alpha', label: 'A. B. C.' },
           ]}
-          onChange={(v) => dispatch({ type: 'setProps', id, before: { numbering: t.numbering }, after: { numbering: v === 'none' ? null : { format: v, apply_to_subtree: true } } }, 'Đánh số')}
+          onChange={(v) => dispatch({ type: 'setProps', id, before: { numbering: t.numbering }, after: { numbering: v === 'inherit' ? null : { format: v, apply_to_subtree: true } } }, 'Đánh số')}
         />
       </Field>
     </div>
@@ -216,25 +231,30 @@ function ContentTab({ id }: { id: string }) {
 function UrlField({ url, onChange }: { url: string | null; onChange: (v: string | null) => void }) {
   const [draft, setDraft] = useState<string | null>(null)
   const cancelBlur = useRef(false)
+  const errorId = useId()
+  const [invalid, setInvalid] = useState(false)
   const shown = draft ?? (url ?? '')
   const commit = () => {
     if (cancelBlur.current || draft === null) return
-    setDraft(null)
     const v = draft.trim() || null
-    if (v && !validTopicUrl(v)) return // không hợp lệ: bỏ draft, giữ giá trị cũ
+    if (v && !validTopicUrl(v)) { setInvalid(true); return }
+    setInvalid(false)
+    setDraft(null)
     if ((v ?? null) !== (url ?? null)) onChange(v)
   }
   return (
-    <TextInput
+    <div><TextInput
       value={shown}
+      aria-invalid={invalid || undefined}
+      aria-describedby={invalid ? errorId : undefined}
       placeholder="https://…"
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => { setDraft(e.target.value); setInvalid(false) }}
       onBlur={commit}
       onKeyDown={(e) => {
         if (e.key === 'Enter') { e.preventDefault(); (e.target as HTMLInputElement).blur() }
-        if (e.key === 'Escape') { e.stopPropagation(); cancelBlur.current = true; setDraft(null); e.currentTarget.blur(); cancelBlur.current = false }
+        if (e.key === 'Escape') { e.stopPropagation(); cancelBlur.current = true; setInvalid(false); setDraft(null); e.currentTarget.blur(); cancelBlur.current = false }
       }}
-    />
+    />{invalid && <p id={errorId} role="alert" className="mt-1 text-[11.5px] text-[var(--danger)]">Liên kết chưa hợp lệ. Hãy dùng http://, https:// hoặc mailto:.</p>}</div>
   )
 }
 
@@ -279,7 +299,7 @@ function TextTab({ ids }: { ids: string[] }) {
   const lineHeight = mixed(resolved.map(style => style.lineHeight))
   const paragraphGap = mixed(resolved.map(style => style.paragraphGap))
   const wrap = mixed(resolved.map(style => style.wrap))
-  const wrapWidth = mixed(resolved.map(style => style.wrapWidth))
+  const wrapWidth = mixed(resolved.map(style => style.wrapWidthExplicit ? style.wrapWidth : null))
   const fontOptions = [
     { value: 'Noto Sans, ui-sans-serif, system-ui', label: 'Noto Sans (mặc định)' },
     { value: 'Inter, ui-sans-serif, system-ui', label: 'Inter' },
@@ -366,7 +386,7 @@ function TextTab({ ids }: { ids: string[] }) {
       <Field label="Wrap" hint="Khi để trống: node Auto tự nở ngang theo cỡ chữ; node Cố định dùng trọn bề rộng khung. Khi đặt giá trị (80–800): giới hạn chiều ngang dòng chữ trước khi xuống dòng.">
         <Row>
           <ToggleField value={wrap === '—' ? null : wrap} mixed={wrap === '—'} aria-label="Bật tự động xuống dòng" onChange={(v) => setStyle({ wrap: v }, 'Wrap')} />
-          <NumberInput value={typeof wrapWidth === 'number' ? wrapWidth : null} min={80} max={800} unit="world" aria-label="Bề rộng wrap (world) — để trống để tự tính theo kích thước node" disabled={wrap === false} onCommit={(v) => setStyle({ wrap_width_world: v }, 'Bề rộng wrap')} />
+          <NumberInput emptyLabel={wrapWidth === '—' ? '—' : ''} hint={wrapWidth === '—' ? 'Nhiều giá trị' : 'Auto khi để trống'} value={typeof wrapWidth === 'number' ? wrapWidth : null} min={80} max={800} unit="world" aria-label="Bề rộng wrap (world) — để trống để tự tính theo kích thước node" disabled={wrap === false} onCommit={(v) => setStyle({ wrap_width_world: v }, 'Bề rộng wrap')} />
         </Row>
       </Field>
       <Field label="Lề trong T/R/B/D (0–64 world)">
@@ -497,6 +517,7 @@ function BranchTab({ id }: { id: string }) {
   const b = t.branch_style_override ?? null
   const isCentral = doc.central_topic_id === id
   const hasKids = childrenOf(doc, id).length > 0
+  const canSetSide = doc.layout.kind === 'balanced' && doc.layout.direction === 'both' && t.parent_id === doc.central_topic_id
   return (
     <div>
       <SectionTitle title="Màu nhánh" first />
@@ -521,8 +542,8 @@ function BranchTab({ id }: { id: string }) {
           onChange={(v) => dispatch({ type: 'setBranchStyle', id, before: b, after: { edge_routing: v as never } }, 'Kiểu nối')} />
       </Field>
       <SectionTitle title="Vị trí và sắp xếp" />
-      <Field label="Bên nhánh (Balanced)">
-        <Segmented value={t.branch_side as string}
+      <Field label="Bên nhánh (Balanced)" hint={!canSetSide ? 'Chỉ áp dụng cho nhánh con trực tiếp của trung tâm trong Balanced hai phía.' : undefined}>
+        <Segmented disabled={!canSetSide} value={t.branch_side as string}
           options={[{ value: 'auto', label: 'Tự động' }, { value: 'left', label: 'Trái' }, { value: 'right', label: 'Phải' }]}
           onChange={(v) => dispatch({ type: 'setProps', id, before: { branch_side: t.branch_side }, after: { branch_side: v as never } }, 'Bên nhánh')} />
       </Field>

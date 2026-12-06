@@ -34,6 +34,13 @@ let _flushCamera: (() => Promise<boolean>) | undefined
 
 export interface Toast { id: string; severity: 'info' | 'warn' | 'error' | 'success'; text: string; detail?: string }
 export interface EditorState { sessionId: string; nodeId: string; field: 'title' | 'notes'; draft: string; baseText: string; selectAllOnStart?: boolean; selectAllFocusRootId?: string | null; composing?: boolean }
+export interface NotesCompositionTarget { projectId: string; generation: number; sessionId: string; nodeId: string }
+interface NotesJournalReconciliation extends NotesCompositionTarget {
+  id: string; epoch?: string; createdAt: string; baseText: string; detached: boolean
+  journal?: { key: string; raw: string }
+  phase: 'pending' | 'waiting-save' | 'error'; error?: string
+}
+interface NotesSaveVerification { id: string; projectId: string; generation: number; epoch?: string; raw: string }
 interface CrosslinkEditorState { sessionId: string; projectId: string; generation: number; linkId: string; base: string; text: string; composing: boolean }
 export interface ExportDialogState {
   open: true
@@ -109,6 +116,8 @@ export interface AppState {
   /* internals */
   _autosaveTimer: ReturnType<typeof setTimeout> | null
   _journalTimer: ReturnType<typeof setTimeout> | null
+  _notesJournalReconciliations: NotesJournalReconciliation[]
+  _notesSaveVerification: NotesSaveVerification | null
   _unwatch: (() => void) | null
 
   init: () => void
@@ -153,6 +162,7 @@ export interface AppState {
   /* editor + draft journal */
   startEdit: (nodeId: string, field: 'title' | 'notes', options?: { selectAllOnStart?: boolean }) => void
   setEditorComposing: (sessionId: string, composing: boolean) => void
+  finishNotesComposition: (target: NotesCompositionTarget, text: string) => boolean
   updateDraft: (text: string) => void
   commitEdit: () => boolean
   cancelEdit: () => void
@@ -198,11 +208,18 @@ function pruneSelection(doc: ProjectDocV3, selection: string[]): string[] {
 export const useApp = create<AppState>((set, get) => ({
   persistedRaw: null, generation: 0, transitionBusy: false, leavePrompt: null,
   chooseLeave: async (choice) => {
+    const source = get()
+    const epoch = source.doc ? projectEpoch(source, source.doc.project_id) : undefined
     const prompt = get().leavePrompt
     if (!prompt) return
     set({ leavePrompt: null })
-    if (choice === 'cancel') { prompt.resolve(false); if (get().saveStatus === 'dirty') get().scheduleAutosave(); return }
-    prompt.resolve(await executeTransition(prompt.run, choice === 'save'))
+    if (choice === 'cancel') {
+      prompt.resolve(false)
+      if (get().saveStatus === 'dirty') get().scheduleAutosave()
+      resumeNotesDraft(source, epoch)
+      return
+    }
+    prompt.resolve(await executeTransition(prompt.run, choice === 'save', choice === 'discard'))
   },
   hydrated: false,
   settings: defaultSettings(),
@@ -242,6 +259,8 @@ export const useApp = create<AppState>((set, get) => ({
   toasts: [],
   _autosaveTimer: null,
   _journalTimer: null,
+  _notesJournalReconciliations: [],
+  _notesSaveVerification: null,
   _unwatch: null,
 
   /* ---------------- init ---------------- */
@@ -780,6 +799,11 @@ export const useApp = create<AppState>((set, get) => ({
       if (!keepCrosslinkDraft) reportError('Không thể ghi an toàn', message)
       return Promise.resolve({ kind: 'error' as const, message })
     }
+    if (!keepCrosslinkDraft && (current.editor?.composing || current.crosslinkEditor?.composing)) {
+      current.toast('warn', finishCompositionMessage)
+      return Promise.resolve({ kind: 'cancelled' as const })
+    }
+    if (!keepCrosslinkDraft && !get().commitEdit()) return Promise.resolve({ kind: 'cancelled' as const })
     if (!keepCrosslinkDraft && !get().commitCrosslinkEdit()) {
       return Promise.resolve({ kind: 'cancelled' as const })
     }
@@ -797,9 +821,15 @@ export const useApp = create<AppState>((set, get) => ({
     const snapshot = structuredClone(st.doc)
     const generation = st.generation
     const raw = JSON.stringify(snapshot)
+    const verification: NotesSaveVerification = { id: uuid(), projectId: snapshot.project_id, generation, epoch: projectEpoch(st, snapshot.project_id), raw }
     if (st._autosaveTimer) clearTimeout(st._autosaveTimer)
-    set({ saveStatus: 'saving', _autosaveTimer: null })
+    set({ saveStatus: 'saving', _autosaveTimer: null, _notesSaveVerification: verification })
     const promise = (async (): Promise<SaveResult> => {
+      // A waiting-save reconciliation has no unresolved promise: save must be able to advance it.
+      let notesTasks = liveNotesReconciliations(st)
+      if (notesTasks.length) await Promise.all(notesTasks.map(task => notesReconciliationWrites.get(task.id)))
+      const notesOutcomes = new Map<string, NotesReconciliationOutcome>()
+      let failedNotesTask: NotesJournalReconciliation | undefined
       let journalRaw: string | null = null
       let journalKey: string | null = null
       const saveOptions: NonNullable<Parameters<typeof persistProject>[2]> = {
@@ -808,11 +838,21 @@ export const useApp = create<AppState>((set, get) => ({
           ? activeProjectIdentity.legacyDepths : undefined,
         beforeLockedSave: async () => { saveOptions.auxiliaryProtection = await currentAuxiliaryProtection() },
         beforeSave: () => {
+          notesTasks = liveNotesReconciliations(get()).filter(task => task.projectId === snapshot.project_id && task.generation === generation)
           journalKey = projectJournalKey(st, snapshot.project_id)
           journalRaw = journalKey === null ? null : localStorage.getItem(journalKey)
         },
         identity: { storageEpoch: projectEpoch(st, snapshot.project_id) },
         afterSave: () => {
+          if (notesTasks.length) {
+            for (const task of notesTasks) {
+              try { notesOutcomes.set(task.id, reconcileNotesJournalLocked(task, saveOptions.auxiliaryProtection, { raw, source: st.doc!, verificationId: verification.id })) }
+              catch (error) { failedNotesTask = task; throw error }
+            }
+            // A newer editor may have committed while an older notes cleanup was pending.
+            // Preserve unrelated journals; retain the normal cleanup for that verified commit.
+            if (!journalRaw || !ownsCommittedDraft(st, journalRaw)) return
+          }
           if (!journalKey || !journalRaw || isAuxiliaryProtected('journal', journalKey, journalRaw, saveOptions.auxiliaryProtection)
             || localStorage.getItem(journalKey) !== journalRaw
             || get().editor?.draft !== get().editor?.baseText) return
@@ -831,6 +871,7 @@ export const useApp = create<AppState>((set, get) => ({
       const r = await persistProject(snapshot, st.persistedRaw, saveOptions)
       if (get().generation !== generation) return { kind: 'cancelled' }
       if (r.kind === 'error') {
+        if (failedNotesTask) finishNotesReconciliation(failedNotesTask, 'error', r.message)
         if (r.writtenRaw !== undefined) set({ persistedRaw: r.writtenRaw })
         set({ saveStatus: 'error', saveError: r.message })
         get().toast('error', 'Lỗi lưu', r.message + '. Nội dung vẫn được giữ; hãy thử lại hoặc Xuất.')
@@ -842,9 +883,14 @@ export const useApp = create<AppState>((set, get) => ({
         return r
       }
       const documentDirty = JSON.stringify(get().doc) !== raw
-      set({ persistedRaw: r.raw, savedHash: simpleHash(raw), registry: loadRegistry(undefined, true), saveStatus: documentDirty ? 'dirty' : 'clean', saveError: null })
+      for (const task of notesTasks) {
+        const outcome = notesOutcomes.get(task.id)
+        if (outcome) finishNotesReconciliation(task, outcome)
+      }
+      set({ persistedRaw: r.raw, savedHash: simpleHash(raw), registry: loadRegistry(undefined, true), saveStatus: documentDirty ? 'dirty' : 'clean', saveError: null,
+        ...(get()._notesSaveVerification?.id === verification.id ? { _notesSaveVerification: null } : {}) })
       if (documentDirty && get().settings.autosaveEnabled) get().scheduleAutosave()
-      return { kind: 'saved', projectId: snapshot.project_id, revision: snapshot.document_revision, stillDirty: documentDirty || hasCrosslinkDraft(get()) }
+      return { kind: 'saved', projectId: snapshot.project_id, revision: snapshot.document_revision, stillDirty: documentDirty || hasEditorDraft(get()) || hasCrosslinkDraft(get()) || liveNotesReconciliations(get()).length > 0 }
     })().catch((e): SaveResult => {
       if (get().generation === generation) { set({ saveStatus: 'error', saveError: String(e) }); reportError('Lỗi lưu', e) }
       return { kind: 'error', message: String(e) }
@@ -872,7 +918,7 @@ export const useApp = create<AppState>((set, get) => ({
     const ok = await openStored(get().doc!.project_id, false)
     if (ok) get().toast('info', 'Đã tải lại từ đĩa')
     return ok
-  }, true),
+  }, true, true),
   resolveConflictSaveAs: () => requestTransition(async () => {
     const st = get()
     if (!st.doc) return false
@@ -981,12 +1027,41 @@ export const useApp = create<AppState>((set, get) => ({
   },
   setEditorComposing: (sessionId, composing) => {
     const editor = get().editor
-    if (editor?.sessionId === sessionId) set({ editor: { ...editor, composing } })
+    if (editor?.sessionId === sessionId) {
+      if (composing) invalidateLiveNotesReconciliation(sessionId)
+      set({ editor: { ...editor, composing } })
+    }
+  },
+  finishNotesComposition: (target, text) => {
+    const st = get(), editor = st.editor
+    if (!st.doc || st.doc.project_id !== target.projectId || st.generation !== target.generation
+      || !editor?.composing || editor.field !== 'notes' || editor.sessionId !== target.sessionId
+      || editor.nodeId !== target.nodeId || !getTopic(st.doc, target.nodeId)) return false
+    // Completion belongs to the live session even while a leave/close decision is pending.
+    // Publish text and composition status together so the journal timer owns the final editor.
+    const completed = { ...editor, draft: text, composing: false }
+    set({ editor: completed })
+    const current = get()
+    if (current.editor !== completed || current.generation !== target.generation || current.doc?.project_id !== target.projectId) return true
+    if (text === editor.baseText) {
+      beginNotesReconciliation(current)
+      return true
+    }
+    invalidateLiveNotesReconciliation(editor.sessionId)
+    if (current.editor === completed && current.generation === target.generation
+      && current.doc?.project_id === target.projectId && !current.transitionBusy && !current.leavePrompt && !nativeCloseAttempt) {
+      scheduleEditorDraft(current)
+    }
+    return true
   },
   updateDraft: (text) => {
     const st = get()
     if (!st.editor || st.transitionBusy || st.leavePrompt) return
     set({ editor: { ...st.editor, draft: text } })
+    if (st.editor.field === 'notes') {
+      if (text !== st.editor.baseText || st.editor.composing) invalidateLiveNotesReconciliation(st.editor.sessionId)
+      else { beginNotesReconciliation(get()); return }
+    }
     scheduleEditorDraft(get())
   },
   commitEdit: () => {
@@ -1106,7 +1181,11 @@ export const useApp = create<AppState>((set, get) => ({
         const protection = hasNativeTransferBridge() ? await readTransferRecoveryProtection() : undefined
         if (protection?.unavailable) throw new Error('Chưa đọc được bằng chứng Transfer. Hãy thử lại.')
         assertProjectNotRestoring(c.projectId, protection)
-        if (!isRecoveryProtected(c, protection) && JSON.stringify(readDraftJournal(c.projectId, c.journalKey)) === JSON.stringify(c.draft)) clearDraftJournal(c.projectId, c.journalKey)
+        if (!isRecoveryProtected(c, protection) && JSON.stringify(readDraftJournal(c.projectId, c.journalKey)) === JSON.stringify(c.draft)) {
+          const key = c.journalKey ?? STORAGE_KEYS.journal(c.projectId)
+          clearDraftJournal(c.projectId, key)
+          settleRemovedNotesJournal(c.projectId, key)
+        }
       })
       const candidates = get().recovery.candidates.filter(candidate => candidate !== c)
       set({ recovery: { open: candidates.length > 0, candidates } })
@@ -1153,7 +1232,10 @@ export const useApp = create<AppState>((set, get) => ({
       } : undefined
       const afterSave = () => {
         // This is the same locked operation that verified the journal before saving.
-        if (verifiedJournal !== null && localStorage.getItem(journalKey) === verifiedJournal) clearDraftJournal(c.projectId, journalKey)
+        if (verifiedJournal !== null && localStorage.getItem(journalKey) === verifiedJournal) {
+          clearDraftJournal(c.projectId, journalKey)
+          settleRemovedNotesJournal(c.projectId, journalKey)
+        }
       }
       if (!await writeCandidate(key, doc, true, true, copy ? null : c.baseRaw!, { beforeSave, beforeLockedSave, afterSave })) return false
       pendingCandidates.delete(key)
@@ -1282,6 +1364,7 @@ function createManualTopic(build: (doc: ProjectDocV3) => { command: Command; nod
 let activeSave: { generation: number; raw: string; promise: Promise<SaveResult> } | null = null
 const ownedCommittedJournals = new Map<string, { raw: string; generation: number; epoch?: string }>()
 const draftWrites = new Map<string, Promise<boolean>>()
+const notesReconciliationWrites = new Map<string, Promise<boolean>>()
 type PendingDraftWrite = { id: string; generation: number; epoch?: string; preserveForeign: boolean }
 const pendingDraftWrites = new Set<PendingDraftWrite>()
 let activeProjectIdentity: { id: string; generation: number; epoch?: string; initialEpochRaw?: string; registryReadOnly?: boolean; legacyDepths?: Map<string, number> } | undefined
@@ -1406,6 +1489,7 @@ function ownsCommittedDraft(st: AppState, raw: string) {
 function clearEditorJournal(st: AppState) {
   if (st._journalTimer) clearTimeout(st._journalTimer)
   if (!st.doc || !st.editor) return
+  if (st.editor.field === 'notes') { beginNotesReconciliation(st, true); return }
   const id = st.doc.project_id
   const owner = st.editor.sessionId
   const write = writeProjectAuxiliary(st, protection => {
@@ -1417,6 +1501,147 @@ function clearEditorJournal(st: AppState) {
   })
   draftWrites.set(id, write)
   void write.then(() => { if (draftWrites.get(id) === write) draftWrites.delete(id) })
+}
+
+type NotesReconciliationOutcome = 'done' | 'kept' | 'stale' | 'pending' | 'waiting-save' | 'error'
+
+function notesTaskMatches(st: AppState, task: NotesJournalReconciliation): boolean {
+  if (st.doc?.project_id !== task.projectId || st.doc.created_at !== task.createdAt
+    || st.generation !== task.generation || projectEpoch(st, task.projectId) !== task.epoch) return false
+  return task.detached || !!getTopic(st.doc, task.nodeId) && (getTopic(st.doc, task.nodeId)?.notes ?? '') === task.baseText
+    && !!st.editor && st.editor.sessionId === task.sessionId && st.editor.nodeId === task.nodeId
+    && st.editor.field === 'notes' && !st.editor.composing && st.editor.draft === task.baseText && st.editor.baseText === task.baseText
+}
+
+function notesSaveVerification(st: AppState) {
+  const proof = st._notesSaveVerification
+  return proof && st.doc?.project_id === proof.projectId && st.generation === proof.generation
+    && projectEpoch(st, proof.projectId) === proof.epoch ? proof : null
+}
+
+function liveNotesReconciliations(st: AppState): NotesJournalReconciliation[] {
+  return st._notesJournalReconciliations.filter(task => notesTaskMatches(st, task))
+}
+
+function invalidateLiveNotesReconciliation(sessionId: string) {
+  useApp.setState(st => ({ _notesJournalReconciliations: st._notesJournalReconciliations.filter(task => task.detached || task.sessionId !== sessionId) }))
+}
+
+function notesTaskOwnsRaw(task: NotesJournalReconciliation, raw: string): boolean {
+  if (task.journal && task.journal.raw !== raw) return false
+  try {
+    const journal = JSON.parse(raw) as DraftJournalRecord | null
+    return journal?.journal_schema_version === 1 && journal.project_id === task.projectId
+      && journal.editor_session_id === task.sessionId && journal.node_id === task.nodeId && journal.field === 'notes'
+      && Number.isFinite(journal.base_document_revision) && typeof journal.draft_text === 'string' && typeof journal.timestamp === 'string'
+      && (journal.base_field_value === undefined || typeof journal.base_field_value === 'string')
+      && (journal.base_field_value === undefined || journal.base_field_value === task.baseText)
+      && (journal.project_created_at === undefined || typeof journal.project_created_at === 'string')
+      && (journal.project_created_at === undefined || journal.project_created_at === task.createdAt)
+  } catch { return false }
+}
+
+function finishNotesReconciliation(task: NotesJournalReconciliation, outcome: NotesReconciliationOutcome, error?: string) {
+  const current = useApp.getState()
+  const live = current._notesJournalReconciliations.find(t => t.id === task.id)
+  if (!live) return
+  const keep = notesTaskMatches(current, live) && ['pending', 'waiting-save', 'error'].includes(outcome)
+  useApp.setState({ _notesJournalReconciliations: current._notesJournalReconciliations.flatMap(t => t.id !== task.id ? [t]
+    : keep ? [{ ...t, phase: outcome as NotesJournalReconciliation['phase'], error }] : []) })
+  if (keep && outcome === 'error' && current._notesJournalReconciliations.find(t => t.id === task.id)?.phase !== 'error') {
+    reportError('Chưa đồng bộ được bản nháp', error ?? 'Nội dung vẫn được giữ. Hãy thử Lưu lại.')
+  }
+}
+
+/** Explicit recovery/discard may settle the journal, but cannot verify an incomplete save. */
+function settleRemovedNotesJournal(projectId: string, key: string) {
+  if (localStorage.getItem(key) !== null) throw new Error('Không xác thực được việc dọn bản nháp.')
+  for (const task of liveNotesReconciliations(useApp.getState())) {
+    if (task.projectId === projectId && (!task.journal || task.journal.key === key)) finishNotesReconciliation(task, 'done')
+  }
+}
+
+function reconcileNotesJournalLocked(task: NotesJournalReconciliation, protection?: TransferRecoveryProtection,
+  saved?: { raw: string; source: ProjectDocV3; verificationId: string }): NotesReconciliationOutcome {
+  const st = useApp.getState()
+  const current = st._notesJournalReconciliations.find(t => t.id === task.id)
+  if (!current || !notesTaskMatches(st, current)) return 'stale'
+  if (!saved && (st.transitionBusy || st.leavePrompt || nativeCloseAttempt)) return 'pending'
+  if (protection?.unavailable) throw new Error('Chưa xác minh được journal macOS. Hãy thử Lưu lại.')
+  const metadata = loadRegistry().find(m => m.id === task.projectId)
+  assertRegistryTarget(task.projectId, st.doc)
+  if (metadata?.storageEpoch !== task.epoch || isTrashRestorePending(task.projectId, task.epoch, protection)) {
+    throw new Error('Dự án đã đổi thế hệ hoặc đang Khôi phục.')
+  }
+  const rawProject = projectRaw(task.projectId)
+  if (rawProject === null || rawProject !== (saved?.raw ?? st.persistedRaw)) throw new Error('Bản lưu đã thay đổi trước khi đối chiếu bản nháp.')
+  const disk = readStoredProject(rawProject, task.projectId)
+  if (!disk || disk.created_at !== task.createdAt) throw new Error('Không xác minh được bản lưu của ghi chú.')
+  const key = auxiliaryKeyForWrite('journal', st.doc!, task.epoch, protection)
+  if (key === null) return 'kept'
+  const raw = localStorage.getItem(key)
+  if (raw === null) return 'done'
+  if (!notesTaskOwnsRaw(current, raw) || isAuxiliaryProtected('journal', key, raw, protection)) return 'kept'
+  // Bind once under the lock; Undo does not revoke a retired editor's ownership.
+  if (current.journal && (current.journal.key !== key || current.journal.raw !== raw)) return 'kept'
+  if (!current.journal) useApp.setState(state => ({ _notesJournalReconciliations: state._notesJournalReconciliations.map(t => t.id === task.id ? { ...t, journal: { key, raw } } : t) }))
+  const verification = notesSaveVerification(st)
+  if (saved) {
+    if (verification?.id !== saved.verificationId || verification.raw !== saved.raw || st.doc !== saved.source) return 'waiting-save'
+  } else if (verification) return 'waiting-save'
+  if (JSON.stringify(disk) !== JSON.stringify(st.doc)) return 'waiting-save'
+  const latest = useApp.getState()._notesJournalReconciliations.find(t => t.id === task.id)
+  if (!latest || !notesTaskMatches(useApp.getState(), latest) || localStorage.getItem(key) !== raw) return 'stale'
+  clearDraftJournal(task.projectId, key)
+  if (localStorage.getItem(key) !== null) throw new Error('Không xác thực được việc dọn bản nháp.')
+  return 'done'
+}
+
+function runNotesReconciliation(task: NotesJournalReconciliation) {
+  if (notesReconciliationWrites.has(task.id)) return
+  const st = useApp.getState()
+  let outcome: NotesReconciliationOutcome = 'pending'
+  let message = 'Chưa xác minh được việc đồng bộ bản nháp. Hãy thử Lưu lại.'
+  const write = writeProjectAuxiliary(st, protection => {
+    try { outcome = reconcileNotesJournalLocked(task, protection) }
+    catch (error) { outcome = 'error'; message = error instanceof Error ? error.message : String(error); throw error }
+  }, () => {
+    const current = useApp.getState()
+    const live = current._notesJournalReconciliations.find(t => t.id === task.id)
+    if (!live || !notesTaskMatches(current, live) || loadRegistry().find(m => m.id === task.projectId)?.storageEpoch !== task.epoch) {
+      outcome = 'stale'
+      return false
+    }
+    return true
+  }).then(ok => {
+    const current = useApp.getState()
+    const live = current._notesJournalReconciliations.find(t => t.id === task.id)
+    if (!ok && outcome !== 'stale' && live && notesTaskMatches(current, live)) outcome = 'error'
+    finishNotesReconciliation(task, outcome, outcome === 'error' ? message : undefined)
+    return ok && outcome !== 'error'
+  })
+  notesReconciliationWrites.set(task.id, write)
+  draftWrites.set(task.projectId, write)
+  void write.then(() => {
+    notesReconciliationWrites.delete(task.id)
+    if (draftWrites.get(task.projectId) === write) draftWrites.delete(task.projectId)
+    const current = useApp.getState(), live = liveNotesReconciliations(current).find(t => t.id === task.id)
+    if (outcome === 'pending' && live && !current.transitionBusy && !current.leavePrompt && !nativeCloseAttempt && current.saveStatus !== 'conflict') runNotesReconciliation(live)
+  })
+}
+
+function beginNotesReconciliation(st: AppState, detached = false) {
+  const { doc, editor } = st
+  if (!doc || !editor || editor.field !== 'notes' || !detached && (editor.composing || editor.draft !== editor.baseText)) return
+  if (st._journalTimer) clearTimeout(st._journalTimer)
+  const existing = liveNotesReconciliations(st)
+  const previous = existing.find(t => t.sessionId === editor.sessionId && t.nodeId === editor.nodeId)
+  const task: NotesJournalReconciliation = previous ? { ...previous, detached: previous.detached || detached } : {
+    id: uuid(), projectId: doc.project_id, generation: st.generation, epoch: projectEpoch(st, doc.project_id),
+    createdAt: doc.created_at, sessionId: editor.sessionId, nodeId: editor.nodeId, baseText: editor.baseText, detached, phase: 'pending',
+  }
+  useApp.setState({ _journalTimer: null, _notesJournalReconciliations: [...existing.filter(t => t.id !== task.id), task] })
+  if (!st.transitionBusy && !st.leavePrompt && !nativeCloseAttempt && st.saveStatus !== 'conflict') runNotesReconciliation(task)
 }
 
 function afterDocumentChange(st: AppState, doc: ProjectDocV3): Partial<AppState> {
@@ -1433,6 +1658,18 @@ function afterDocumentChange(st: AppState, doc: ProjectDocV3): Partial<AppState>
     patch.cameraBeforeFocus = null
   }
   return patch
+}
+
+function resumeNotesDraft(source: AppState, epoch: string | undefined) {
+  const st = useApp.getState(), editor = st.editor
+  if (!st.doc || st.transitionBusy || st.leavePrompt || nativeCloseAttempt || st.saveStatus === 'conflict'
+    || st.doc.project_id !== source.doc?.project_id || st.generation !== source.generation
+    || projectEpoch(st, st.doc.project_id) !== epoch) return
+  for (const task of liveNotesReconciliations(st)) if (task.detached && task.phase === 'pending') runNotesReconciliation(task)
+  if (!editor || editor.field !== 'notes' || editor.composing
+    || editor.sessionId !== source.editor?.sessionId || editor.nodeId !== source.editor.nodeId) return
+  if (editor.draft === editor.baseText) beginNotesReconciliation(st)
+  else scheduleEditorDraft(st, true)
 }
 
 function scheduleEditorDraft(st: AppState, preserveForeign = false) {
@@ -1504,13 +1741,23 @@ export function hasCrosslinkDraft(st: AppState): boolean {
   return !!draft && draft.generation === st.generation && draft.projectId === st.doc?.project_id
     && (draft.text !== draft.base || draft.composing)
 }
+export function hasEditorDraft(st: AppState): boolean {
+  return !!st.editor && (st.editor.draft !== st.editor.baseText || !!st.editor.composing)
+}
+export function effectiveSaveStatus(st: AppState): SaveStatus {
+  if (st.saveStatus !== 'clean') return st.saveStatus
+  if (notesSaveVerification(st)) return 'error'
+  const notesTasks = liveNotesReconciliations(st)
+  if (notesTasks.some(t => t.phase === 'error')) return 'error'
+  return hasEditorDraft(st) || hasCrosslinkDraft(st) || notesTasks.length ? 'dirty' : st.saveStatus
+}
 export function isExportSnapshotCurrent(st: AppState, state: ExportDialogState): boolean {
   return st.exportOpen === state && st.generation === state.generation && st.doc === state.source
     && (st.saveStatus === 'conflict') === state.conflict && st.crosslinkEditor === state.draft
 }
 
 export function hasUnsaved(st: AppState): boolean {
-  return !!st.doc && (st.saveStatus !== 'clean' || !!st.editor && st.editor.draft !== st.editor.baseText || hasCrosslinkDraft(st))
+  return !!st.doc && effectiveSaveStatus(st) !== 'clean'
 }
 function flushCameraSession() {
   if (_camSaveTimer) clearTimeout(_camSaveTimer)
@@ -1529,7 +1776,7 @@ function stopProjectTimers() {
 function deactivate() {
   stopProjectTimers()
   activeProjectIdentity = undefined
-  useApp.setState(st => ({ doc: null, editor: null, crosslinkEditor: null, exportOpen: null, generation: st.generation + 1, persistedRaw: null, savedHash: null, saveStatus: 'none', saveError: null, past: [], future: [], selection: [], focusRootId: null, cameraBeforeFocus: null, _autosaveTimer: null, _journalTimer: null, _unwatch: null }))
+  useApp.setState(st => ({ doc: null, editor: null, crosslinkEditor: null, exportOpen: null, _notesJournalReconciliations: [], _notesSaveVerification: null, generation: st.generation + 1, persistedRaw: null, savedHash: null, saveStatus: 'none', saveError: null, past: [], future: [], selection: [], focusRootId: null, cameraBeforeFocus: null, _autosaveTimer: null, _journalTimer: null, _unwatch: null }))
 }
 function activate(doc: ProjectDocV3, raw: string, registryReadOnly = false, protection?: TransferRecoveryProtection) {
   assertUniqueTopicIds(doc.topics)
@@ -1550,7 +1797,7 @@ function activate(doc: ProjectDocV3, raw: string, registryReadOnly = false, prot
   // An Undo may restore the validated legacy depth even after a shallower revision has been saved.
   const legacyDepths = new Map([...topicDepths(doc.topics, doc.central_topic_id)].filter(([, depth]) => depth >= LIMITS.depth))
   activeProjectIdentity = { id: doc.project_id, generation: previous.generation + 1, epoch, registryReadOnly, legacyDepths: legacyDepths.size ? legacyDepths : undefined }
-  useApp.setState(st => ({ doc: structuredClone(doc), generation: st.generation + 1, persistedRaw: raw, savedHash: simpleHash(raw), saveStatus: 'clean', saveError: null, settings: loadSettings(), registry, editor: null, crosslinkEditor: null, exportOpen: null, past: [], future: [], selection: [], focusRootId: null, cameraBeforeFocus: null, camera: camera ?? { x: 0, y: 0, zoom: 1 }, cameraReady: !!camera, search: { ...st.search, open: false, matches: [] }, _autosaveTimer: null, _journalTimer: null }))
+  useApp.setState(st => ({ doc: structuredClone(doc), generation: st.generation + 1, persistedRaw: raw, savedHash: simpleHash(raw), saveStatus: 'clean', saveError: null, settings: loadSettings(), registry, editor: null, crosslinkEditor: null, exportOpen: null, _notesJournalReconciliations: [], _notesSaveVerification: null, past: [], future: [], selection: [], focusRootId: null, cameraBeforeFocus: null, camera: camera ?? { x: 0, y: 0, zoom: 1 }, cameraReady: !!camera, search: { ...st.search, open: false, matches: [] }, _autosaveTimer: null, _journalTimer: null }))
   useApp.getState()._startWatch()
 }
 async function openStored(id: string, opened: boolean, registryUnavailable = false): Promise<boolean> {
@@ -1616,7 +1863,7 @@ async function writeCandidate(key: string, doc: ProjectDocV3, makeActive: boolea
   if (!keep) pendingCandidates.delete(key)
   return true
 }
-function requestTransition(run: () => Promise<boolean>, skipGuard = false): Promise<boolean> {
+function requestTransition(run: () => Promise<boolean>, skipGuard = false, discard = false): Promise<boolean> {
   const st = useApp.getState()
   if (st.transitionBusy || st.leavePrompt) return Promise.resolve(false)
   if (!skipGuard && hasUnsaved(st)) {
@@ -1627,10 +1874,11 @@ function requestTransition(run: () => Promise<boolean>, skipGuard = false): Prom
     if (st._autosaveTimer) clearTimeout(st._autosaveTimer)
     return new Promise(resolve => useApp.setState({ leavePrompt: { run, resolve }, _autosaveTimer: null }))
   }
-  return executeTransition(run, false)
+  return executeTransition(run, false, discard)
 }
-async function executeTransition(run: () => Promise<boolean>, save: boolean): Promise<boolean> {
+async function executeTransition(run: () => Promise<boolean>, save: boolean, discard = false): Promise<boolean> {
   const source = useApp.getState()
+  const sourceEpoch = source.doc ? projectEpoch(source, source.doc.project_id) : undefined
   let journal: string | null = null
   try {
     const pendingDraft = source.doc ? draftWrites.get(source.doc.project_id) : undefined
@@ -1652,7 +1900,7 @@ async function executeTransition(run: () => Promise<boolean>, save: boolean): Pr
       if (result.kind !== 'saved' || result.stillDirty) return false
     } else if (activeSave?.generation === source.generation) await activeSave.promise
     const ok = await run()
-    if (ok && source.doc && useApp.getState().generation !== source.generation && journal) {
+    if (ok && source.doc && useApp.getState().generation !== source.generation && journal && (discard || !notesSaveVerification(source))) {
       const { project_id: id } = source.doc
       await writeProjectAuxiliary(source, protection => {
         const key = projectJournalKey(source, id)
@@ -1665,6 +1913,7 @@ async function executeTransition(run: () => Promise<boolean>, save: boolean): Pr
     useApp.setState({ transitionBusy: false })
     const st = useApp.getState()
     if (st.saveStatus === 'dirty' && !st.leavePrompt) st.scheduleAutosave()
+    resumeNotesDraft(source, sourceEpoch)
   }
 }
 
@@ -1818,6 +2067,7 @@ function closeOwnsDraft(state: AppState, raw: string) {
   const id = state.doc?.project_id
   if (!id) return false
   if (ownsCommittedDraft(state, raw)) return true
+  if (liveNotesReconciliations(state).some(task => (!task.journal || task.journal.key === projectJournalKey(state, id)) && notesTaskOwnsRaw(task, raw))) return true
   const editor = state.editor
   if (!editor) return false
   try {
@@ -1870,7 +2120,7 @@ async function finishNativeClose(
       const state = matchingCloseState(attempt, expected)
       if (state._journalTimer) clearTimeout(state._journalTimer)
       if (state._autosaveTimer) clearTimeout(state._autosaveTimer)
-      useApp.setState({ doc: diskDoc, editor: null, crosslinkEditor: null, saveStatus: 'clean', saveError: null, _autosaveTimer: null, _journalTimer: null })
+      useApp.setState({ doc: diskDoc, editor: null, crosslinkEditor: null, saveStatus: 'clean', saveError: null, _autosaveTimer: null, _journalTimer: null, _notesJournalReconciliations: [], _notesSaveVerification: null })
     }
     try { markCleanShutdown() } catch { /* recovery remains available */ }
     nativeCloseAttempt = undefined
@@ -1962,13 +2212,16 @@ export function cancelNativeClose(requestId: string): { ok: true } {
     if ((attempt.resumeDraftTimer || st._journalTimer) && id && st.editor
       && st.editor.sessionId === attempt.state.editor?.sessionId
       && closeMatchesDraft(attempt, { id, generation: st.generation, epoch: projectEpoch(st, id) })) {
-      if (st.settings.draftJournalEnabled) {
+      if (st.editor.field === 'notes' && !st.editor.composing && st.editor.draft === st.editor.baseText) {
+        beginNotesReconciliation(st)
+      } else if (st.settings.draftJournalEnabled) {
         scheduleEditorDraft(st, true)
       } else if (st._journalTimer) {
         clearTimeout(st._journalTimer)
         useApp.setState({ _journalTimer: null })
       }
     }
+    if (!useApp.getState()._journalTimer) resumeNotesDraft(attempt.state, attempt.epoch)
   }
   return { ok: true }
 }

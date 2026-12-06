@@ -1,4 +1,4 @@
-import { hasCrosslinkDraft, hasUnsaved, useApp, type AppState, type SaveStatus } from '../store'
+import { effectiveSaveStatus, hasCrosslinkDraft, hasUnsaved, useApp, type AppState, type SaveStatus } from '../store'
 import { getTopic, descendantsOf } from './tree'
 import { BranchClipboard, branchRoots, copyBranches, copyBranch, pasteBranch } from './clipboard'
 import { cmdBuilders } from './commands'
@@ -470,12 +470,12 @@ export function buildMenuStateSnapshot(viewSession: string, st: AppState = useAp
     hasDoc: !!st.doc,
     projectId: st.doc?.project_id ?? null,
     projectName: st.doc?.name ?? null,
-    saveStatus: st.saveStatus,
+    saveStatus: effectiveSaveStatus(st),
     dirty,
     conflict: st.saveStatus === 'conflict',
     transitionBusy: st.transitionBusy,
     leavePromptOpen: !!st.leavePrompt,
-    modalOpen: hasBlockingDialogOpen(),
+    modalOpen: st.layoutPickerOpen || hasBlockingDialogOpen(),
     focusedField: isFocusedTextField(),
     editingNode: !!st.editor,
     trashCount: trash.length,

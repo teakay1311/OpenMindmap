@@ -144,7 +144,7 @@ export function exportMarkdown(doc: ProjectDocV3, opts: ExportOptions): string {
   const esc = (s: string) => s.replace(/\n/g, ' ')
   const lines2: string[] = []
   const emitNote = (note: string, path: string, indent: string) => {
-    const encoded = /<!--\s*mindmap-note:(?:start|end)\b/.test(note)
+    const encoded = /\r|<!--\s*mindmap-note:(?:start|end)\b/.test(note)
     lines2.push(`${indent}<!-- mindmap-note:start topic-path="${path}"${encoded ? ' encoding="json"' : ''} -->`)
     if (encoded) lines2.push(indent + JSON.stringify(note).replace(/</g, '\\u003c'))
     else note.split('\n').forEach(line => lines2.push(indent + line))
@@ -178,13 +178,33 @@ export function exportMarkdown(doc: ProjectDocV3, opts: ExportOptions): string {
 
 /* ---------------- OPML — MindMap-OPML-1 ---------------- */
 export function exportOPML(doc: ProjectDocV3, opts: ExportOptions): string {
-  const escXml = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  return prepareOPML(doc, opts).xml
+}
+
+/** Preview and download share sanitization; the source document is never changed. */
+export function prepareOPML(doc: ProjectDocV3, opts: ExportOptions): {
+  xml: string; removedCharacters: number; affectedFields: number; emptyTitles: number
+} {
+  let removedCharacters = 0, affectedFields = 0, emptyTitles = 0
+  const escXml = (value: string, title = false) => {
+    let removed = 0
+    const clean = Array.from(value).filter(char => {
+      const cp = char.codePointAt(0)!
+      const valid = cp === 9 || cp === 10 || cp === 13 || (cp >= 0x20 && cp <= 0xD7FF)
+        || (cp >= 0xE000 && cp <= 0xFFFD) || (cp >= 0x10000 && cp <= 0x10FFFF)
+      if (!valid) removed++
+      return valid
+    }).join('')
+    removedCharacters += removed
+    if (removed) { affectedFields++; if (title && !clean.length) emptyTitles++ }
+    return clean.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
     .replace(/\r/g, '&#13;').replace(/\n/g, '&#10;').replace(/\t/g, '&#9;')
+  }
   const visibleOnly = opts.visibility === 'visibleOnly'
   const scopeRoot = exportScopeRoot(doc, opts)
   const roots = scopeRoot ? [scopeRoot] : rootsOf(doc)
   const serializeOutlineAttrs = (node: Topic): string[] => {
-    const attrs = [`text="${escXml(node.text)}"`]
+    const attrs = [`text="${escXml(node.text, true)}"`]
     if (node.notes) attrs.push(`_note="${escXml(node.notes)}"`)
     if (node.checkbox !== null && node.checkbox !== undefined) attrs.push(`isChecked="${node.checkbox}"`)
     const url = validTopicUrl(node.url)
@@ -215,7 +235,7 @@ export function exportOPML(doc: ProjectDocV3, opts: ExportOptions): string {
       ? [`    <outline ${attrs.join(' ')}>`, ...kids, '    </outline>']
       : [`    <outline ${attrs.join(' ')}/>`]
   })
-  return [
+  const xml = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<opml version="2.0">',
     '  <head>',
@@ -227,6 +247,7 @@ export function exportOPML(doc: ProjectDocV3, opts: ExportOptions): string {
     '</opml>',
     '',
   ].join('\n')
+  return { xml, removedCharacters, affectedFields, emptyTitles }
 }
 
 /* ---------------- TXT — MindMap-TXT-1 ---------------- */
@@ -326,12 +347,14 @@ export interface PdfPartitionPlan {
   pageCount: number
 }
 
+export const MAX_PDF_PAGES = 64
+
 const PDF_PAPER_PT: Record<'a4' | 'a3', [number, number]> = {
   a4: [595.28, 841.89],
   a3: [841.89, 1190.55],
 }
 
-function partitionAxis(totalPx: number, maxPagePx: number, intervals: { start: number; end: number }[]): { from: number; to: number }[] | null {
+function partitionAxis(totalPx: number, maxPagePx: number, intervals: { start: number; end: number }[], maxSlices: number): { from: number; to: number }[] | null {
   if (totalPx <= maxPagePx) return [{ from: 0, to: totalPx }]
   if (maxPagePx < 1) return null
   const sorted = [...intervals].sort((a, b) => a.start - b.start || a.end - b.end)
@@ -345,6 +368,7 @@ function partitionAxis(totalPx: number, maxPagePx: number, intervals: { start: n
   const slices: { from: number; to: number }[] = []
   let pos = 0
   while (pos < totalPx) {
+    if (slices.length >= maxSlices) return null
     const limit = Math.min(totalPx, pos + maxPagePx)
     if (limit >= totalPx) {
       slices.push({ from: pos, to: totalPx })
@@ -380,6 +404,19 @@ export function planPdfMultipage(scene: Scene, opts: Pick<ExportOptions, 'pdfPap
   const maxPagePxW = Math.floor(pageW / pointsPerPixel)
   const maxPagePxH = Math.floor(pageH / pointsPerPixel)
 
+  const fail = (error: string): PdfPartitionPlan => ({
+    ok: false, error, vb, pageW, pageH, scale, pointsPerPixel, totalPxW, totalPxH,
+    xSlices: [], ySlices: [], pageCount: 0,
+  })
+  const limitError = `PDF vượt giới hạn ${MAX_PDF_PAGES} trang. Hãy chọn Một trang (fit), khổ giấy lớn hơn hoặc loại vùng thừa.`
+  if (![vb.x, vb.y, vb.w, vb.h, padding, scale, pointsPerPixel, totalPxW, totalPxH, maxPagePxW, maxPagePxH].every(Number.isFinite)
+    || vb.w <= 0 || vb.h <= 0 || padding < 0 || scale <= 0 || pointsPerPixel <= 0 || maxPagePxW < 1 || maxPagePxH < 1) {
+    return fail('Kích thước PDF không hợp lệ.')
+  }
+  const minColumns = Math.ceil(totalPxW / maxPagePxW)
+  const minRows = Math.ceil(totalPxH / maxPagePxH)
+  if (minColumns * minRows > MAX_PDF_PAGES) return fail(limitError)
+
   const xIntervals: { start: number; end: number }[] = []
   const yIntervals: { start: number; end: number }[] = []
   for (const n of scene.nodes) {
@@ -397,12 +434,13 @@ export function planPdfMultipage(scene: Scene, opts: Pick<ExportOptions, 'pdfPap
     xIntervals.push({ start: Math.floor((c.labelBox.x - labelStrokeHalf - vb.x) * scale) - 1, end: Math.ceil((c.labelBox.x + c.labelBox.w + labelStrokeHalf - vb.x) * scale) + 1 })
     yIntervals.push({ start: Math.floor((c.labelBox.y - labelStrokeHalf - vb.y) * scale) - 1, end: Math.ceil((c.labelBox.y + c.labelBox.h + labelStrokeHalf - vb.y) * scale) + 1 })
   }
-  const xSlices = partitionAxis(totalPxW, maxPagePxW, xIntervals)
-  const ySlices = partitionAxis(totalPxH, maxPagePxH, yIntervals)
+  if (![...xIntervals, ...yIntervals].every(iv => Number.isFinite(iv.start) && Number.isFinite(iv.end))) return fail('Kích thước node hoặc nhãn PDF không hợp lệ.')
+  const xSlices = partitionAxis(totalPxW, maxPagePxW, xIntervals, Math.floor(MAX_PDF_PAGES / minRows))
+  const ySlices = xSlices ? partitionAxis(totalPxH, maxPagePxH, yIntervals, Math.floor(MAX_PDF_PAGES / xSlices.length)) : null
   if (!xSlices || !ySlices) {
     return {
       ok: false,
-      error: 'Không tìm được điểm chia trang an toàn mà không cắt ngang node hoặc nhãn trên khổ giấy này. Hãy chọn "Một trang (fit)" hoặc khổ giấy lớn hơn.',
+      error: 'Không tìm được điểm chia trang an toàn trong giới hạn 64 trang mà không cắt ngang node hoặc nhãn trên khổ giấy này. Hãy chọn "Một trang (fit)" hoặc khổ giấy lớn hơn.',
       vb, pageW, pageH, scale, pointsPerPixel, totalPxW, totalPxH, xSlices: [], ySlices: [], pageCount: 0,
     }
   }

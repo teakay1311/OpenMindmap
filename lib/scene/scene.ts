@@ -329,13 +329,13 @@ function buildNumbering(doc: ProjectDocV3, idx: TreeIndex) {
   const result = new Map<string, string>()
   const walk = (pid: string, path: number[], active: string | null) => {
     idxChildren(idx, pid).forEach((t, i) => {
-      const fmt = t.numbering && t.numbering.format !== 'none' ? t.numbering.format : null
-      const current = fmt ?? (t.numbering?.apply_to_subtree === false ? null : active)
+      const own = t.numbering
+      const current = own ? (own.format === 'none' ? null : own.format) : active
       if (current) result.set(t.id, numberingPrefix(current, [...path, i]))
-      walk(t.id, [...path, i], t.numbering?.apply_to_subtree && fmt ? fmt : (active && (!t.numbering || t.numbering.apply_to_subtree !== false) ? active : fmt))
+      walk(t.id, [...path, i], own?.apply_to_subtree ? current : active)
     })
   }
-  rootsOf(doc).forEach(t => walk(t.id, [], t.numbering && t.numbering.format !== 'none' ? t.numbering.format : null))
+  rootsOf(doc).forEach(t => walk(t.id, [], t.numbering?.apply_to_subtree && t.numbering.format !== 'none' ? t.numbering.format : null))
   return result
 }
 

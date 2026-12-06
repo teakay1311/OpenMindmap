@@ -8,7 +8,7 @@
 
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { captureProjectRenameTarget, hasCrosslinkDraft, useApp, type ProjectRenameTarget } from '../lib/store'
+import { captureProjectRenameTarget, effectiveSaveStatus, hasCrosslinkDraft, useApp, type ProjectRenameTarget } from '../lib/store'
 import { placeOverlay } from '../lib/scene/overlay'
 import { getTopic } from '../lib/core/tree'
 import { buildCatalogItems, copySelection, pasteFromClipboard, registerMenuUiActions, type CatalogItem } from '../lib/core/menuCatalog'
@@ -29,7 +29,7 @@ export function AppShell() {
   const hydrated = useApp((s) => s.hydrated)
   const transitionBusy = useApp((s) => s.transitionBusy)
   const doc = useApp((s) => s.doc)
-  const saveStatus = useApp(s => s.saveStatus === 'clean' && hasCrosslinkDraft(s) ? 'dirty' : s.saveStatus)
+  const saveStatus = useApp(effectiveSaveStatus)
   const sidebar = useApp((s) => s.sidebar)
   const inspectorOpen = useApp((s) => s.inspectorOpen)
   const drawMode = useApp((s) => s.drawMode)
@@ -120,7 +120,7 @@ export function AppShell() {
     const onKey = (e: KeyboardEvent) => {
       const st = useApp.getState()
       const target = e.target as HTMLElement
-      if (e.defaultPrevented || e.isComposing || st.transitionBusy || st.leavePrompt) return
+      if (e.defaultPrevented || st.transitionBusy || st.leavePrompt || st.layoutPickerOpen) return
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
       if (document.querySelector('[role="menu"]')) return
       const inField = target?.closest?.('input, textarea, select, [contenteditable="true"]')
@@ -139,7 +139,7 @@ export function AppShell() {
         if (st.focusRootId) { st.exitFocus(); return }
       }
       if (inField || e.isComposing) {
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && target?.matches('[data-crosslink-editor]')) {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && (st.editor || target?.matches('[data-crosslink-editor]'))) {
           e.preventDefault()
           if (e.shiftKey) void st.resolveConflictSaveAs(); else void st.saveNow()
         }
@@ -233,7 +233,7 @@ export function AppShell() {
     }} className="flex h-dvh flex-col overflow-hidden bg-[var(--bg)] text-[var(--text)]">
       {/* Header cố định 44px — single unified command bar */}
       <header inert={transitionBusy} className="relative z-20 flex h-[44px] shrink-0 items-center justify-between gap-1.5 border-b border-[var(--border)] bg-[var(--panel)] px-2.5" style={{ boxShadow: 'var(--shadow-sm)' }}>
-        <div className="flex min-w-0 items-center gap-0.5">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
           <div className="relative flex shrink-0 items-center">
             {nativeMac ? (
               <div data-omm-native-brand className="flex h-8 items-center gap-1.5 rounded-lg px-1.5 text-[13px] font-semibold">
@@ -266,25 +266,25 @@ export function AppShell() {
           </div>
           <Divider />
           <IconBtn title="Mở danh sách dự án (Ctrl+O)" onClick={() => useApp.getState().setSidebar(sidebar === 'open' ? 'collapsed' : 'open')}>
-            <FolderOpenIcon size={16} /><span className="hidden lg:inline">Mở</span>
+            <FolderOpenIcon size={16} /><span className="hidden xl:inline">Mở</span>
           </IconBtn>
           <IconBtn title="Lưu dự án (Ctrl+S)" disabled={!doc || saveStatus === 'clean' || saveStatus === 'conflict'} onClick={() => void useApp.getState().saveNow()}>
-            <SaveIcon size={16} /><span className="hidden lg:inline">Lưu</span>
+            <SaveIcon size={16} /><span className="hidden xl:inline">Lưu</span>
           </IconBtn>
           <Divider />
           <IconBtn title={`Hoàn tác (Ctrl+Z)${past.length && !crosslinkDraft ? ` — ${past[past.length - 1].label}` : ''}`} disabled={!past.length && !crosslinkDraft} onClick={() => useApp.getState().undo()}>
-            <UndoIcon size={16} /><span className="hidden md:inline">Hoàn tác</span>
+            <UndoIcon size={16} /><span className="hidden xl:inline">Hoàn tác</span>
           </IconBtn>
           <IconBtn title="Làm lại (Ctrl+Y)" disabled={!future.length} onClick={() => useApp.getState().redo()}>
-            <RedoIcon size={16} /><span className="hidden md:inline">Làm lại</span>
+            <RedoIcon size={16} /><span className="hidden xl:inline">Làm lại</span>
           </IconBtn>
           <Divider />
           <IconBtn title="Thêm chủ đề con (Tab)" disabled={!doc}
             onMouseDown={e => { if (useApp.getState().crosslinkEditor?.composing) e.preventDefault() }} onClick={() => useApp.getState().addChildToSelection()}>
-            <PlusIcon size={16} /><span className="hidden md:inline">Thêm</span>
+            <PlusIcon size={16} /><span className="hidden xl:inline">Thêm</span>
           </IconBtn>
-          <IconBtn buttonRef={layoutButton} title={`Bố cục (${LAYOUTS.length} kiểu)`} active={layoutPickerOpen} aria-expanded={layoutPickerOpen} aria-haspopup="menu" disabled={!doc} onClick={() => useApp.getState().setLayoutPicker(!layoutPickerOpen)}>
-            <LayoutGridIcon size={16} /><span className="hidden md:inline">Bố cục</span>
+          <IconBtn buttonRef={layoutButton} title={`Bố cục (${LAYOUTS.length} kiểu)`} active={layoutPickerOpen} aria-expanded={layoutPickerOpen} disabled={!doc} onClick={() => useApp.getState().setLayoutPicker(!layoutPickerOpen)}>
+            <LayoutGridIcon size={16} /><span className="hidden xl:inline">Bố cục</span>
           </IconBtn>
           {layoutPickerOpen && (
             <LayoutPopover
@@ -295,10 +295,10 @@ export function AppShell() {
             />
           )}
           <IconBtn title="Kiểu (Inspector)" disabled={!doc} onClick={() => useApp.getState().setInspector(true, useApp.getState().selection.length ? 'text' : 'theme')}>
-            <PaletteBrushIcon size={16} /><span className="hidden md:inline">Kiểu</span>
+            <PaletteBrushIcon size={16} /><span className="hidden xl:inline">Kiểu</span>
           </IconBtn>
           <IconBtn title="Công cụ vẽ: bút, đánh dấu, tẩy, hình" active={drawMode} disabled={!doc} onClick={() => useApp.getState().setDrawMode(!drawMode)}>
-            <PenToolIcon size={16} /><span className="hidden md:inline">Vẽ</span>
+            <PenToolIcon size={16} /><span className="hidden xl:inline">Vẽ</span>
           </IconBtn>
         </div>
 

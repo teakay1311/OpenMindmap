@@ -17,6 +17,7 @@ import {
   commitAndFlushNativeClose,
   discardAndPrepareNativeClose,
   cancelNativeClose,
+  effectiveSaveStatus,
 } from '../lib/store'
 import {
   EXPECTED_LOCAL_ORIGIN,
@@ -2371,4 +2372,186 @@ it('native P1 discards an obsolete debounced write and persists only the current
   useApp.getState().cancelEdit()
   await withStorageWrite(() => {})
   storage.setItem = write
+})
+
+it('AG13-1 manual Save of a draft respects native journal protection with no local guard key', async () => {
+  const { storage, id, draft, destination, native, child, K } = await nativeRestoreFixture()
+  const protectedResponse = native.result
+  native.result = { ok: true }
+  assert.equal(await useApp.getState().openProject(id), true)
+  assert.equal(await useApp.getState().setSettings({ autosaveEnabled: false }), true)
+  native.result = protectedResponse
+  const before = storage.dump()
+  useApp.getState().startEdit(child.id, 'notes')
+  useApp.getState().updateDraft('new notes must stay in RAM')
+  const result = await useApp.getState().saveNow()
+  assert.notEqual(result.kind, 'saved')
+  assert.equal(useApp.getState().doc!.topics.find(t => t.id === child.id)?.notes, 'new notes must stay in RAM')
+  assert.equal(storage.getItem(destination), draft)
+  assert.equal(storage.getItem(K.project(id)), before[K.project(id)])
+  assert.deepEqual(storage.dump(), before)
+  await withStorageWrite(() => {})
+  assert.deepEqual(storage.dump(), before)
+})
+
+function finishNativeNotesIME(nodeId: string, text: string) {
+  useApp.getState().startEdit(nodeId, 'notes')
+  const st = useApp.getState(), editor = st.editor!
+  st.setEditorComposing(editor.sessionId, true)
+  assert.equal(st.finishNotesComposition({ projectId: st.doc!.project_id, generation: st.generation, sessionId: editor.sessionId, nodeId }, text), true)
+}
+
+it.each(['protected', 'unavailable', 'epoch', 'session'] as const)('P2 reverted notes preserve native evidence when %s', async mode => {
+  const { storage, id, native, child, destination, K } = await nativeRestoreFixture()
+  native.result = { ok: true }
+  assert.equal(await useApp.getState().restoreTrash(trashList()[0]), true)
+  assert.equal(await useApp.getState().openProject(id), true)
+  assert.equal(await useApp.getState().setSettings({ autosaveEnabled: false }), true)
+  useApp.getState().startEdit(child.id, 'notes')
+  const st = useApp.getState(), editor = st.editor!, base = editor.baseText
+  const journal = JSON.stringify({ journal_schema_version: 1, project_id: id, project_created_at: st.doc!.created_at,
+    editor_session_id: editor.sessionId, node_id: child.id, field: 'notes', base_document_revision: st.doc!.document_revision,
+    base_field_value: base, draft_text: 'Intermediate native note', timestamp: st.doc!.updated_at })
+  storage.setItem(destination, journal)
+  const epoch = loadRegistry().find(m => m.id === id)!.storageEpoch
+  if (mode === 'protected') native.result = { ok: true, protectionRaw: JSON.stringify([{ id, deletionId: 'p2-native-only',
+    createdAt: st.doc!.created_at, storageEpoch: epoch, journalKey: destination, journal: await sha256Hex(journal), backups: [], session: null }]) }
+  if (mode === 'unavailable') native.result = { ok: false }
+  if (mode === 'epoch' || mode === 'session') native.beforeReply = () => {
+    native.beforeReply = undefined
+    if (mode === 'epoch') storage.setItem(K.registry, JSON.stringify(loadRegistry().map(m => m.id === id ? { ...m, storageEpoch: 'p2-replaced' } : m)))
+    else useApp.setState({ editor: { ...useApp.getState().editor!, sessionId: 'p2-next-session', draft: 'New native draft' } })
+  }
+  const before = storage.dump()
+  const previousErrors = useApp.getState().toasts.filter(t => t.text === 'Chưa đồng bộ được bản nháp').length
+  finishNativeNotesIME(child.id, base)
+  await withStorageWrite(() => {}); await Bun.sleep(10)
+  assert.equal(storage.getItem(destination), journal)
+  if (mode === 'protected' || mode === 'unavailable') assert.deepEqual(storage.dump(), before)
+  if (mode === 'unavailable') {
+    assert.equal(effectiveSaveStatus(useApp.getState()), 'error')
+    native.result = { ok: true }
+    assert.equal((await useApp.getState().saveNow()).kind, 'saved')
+    assert.equal(storage.getItem(destination), null)
+  } else if (mode === 'protected') {
+    inspectNativeCloseState('p2-protected-cancel');cancelNativeClose('p2-protected-cancel')
+    await withStorageWrite(() => {})
+    assert.deepEqual(storage.dump(), before)
+  } else {
+    assert.equal(useApp.getState().toasts.filter(t => t.text === 'Chưa đồng bộ được bản nháp').length, previousErrors)
+    if (mode === 'session') assert.equal(useApp.getState().editor?.draft, 'New native draft')
+  }
+})
+
+it('P1 IME native journal protection without a local guard preserves storage through debounce and close cancellation', async () => {
+  const { storage, id, draft, destination, native, child } = await nativeRestoreFixture()
+  const protectedResponse = native.result
+  native.result = { ok: true }
+  assert.equal(await useApp.getState().openProject(id), true)
+  assert.equal(await useApp.getState().setSettings({ autosaveEnabled: false }), true)
+  native.result = protectedResponse
+  const before = storage.dump()
+  finishNativeNotesIME(child.id, 'Completed IME protected note')
+  await Bun.sleep(580);await withStorageWrite(() => {})
+  assert.equal(storage.getItem(destination), draft)
+  assert.deepEqual(storage.dump(), before)
+  inspectNativeCloseState('ime-protected-close')
+  cancelNativeClose('ime-protected-close')
+  await Bun.sleep(580);await withStorageWrite(() => {})
+  assert.equal(useApp.getState().editor?.draft, 'Completed IME protected note')
+  assert.deepEqual(storage.dump(), before)
+  useApp.getState().cancelEdit();await withStorageWrite(() => {})
+})
+
+it.each(['epoch', 'session'] as const)('P1 IME rejects a queued obsolete journal after native verification changes %s', async changed => {
+  const { storage, id, draft, destination, native, child, K } = await nativeRestoreFixture()
+  native.result = { ok: true }
+  assert.equal(await useApp.getState().openProject(id), true)
+  assert.equal(await useApp.getState().setSettings({ autosaveEnabled: false }), true)
+  finishNativeNotesIME(child.id, 'Completed IME obsolete note')
+  native.beforeReply = () => {
+    native.beforeReply = undefined
+    if (changed === 'epoch') {
+      const registry = JSON.parse(storage.getItem(K.registry)!)
+      storage.setItem(K.registry, JSON.stringify(registry.map((m: { id: string }) => m.id === id ? { ...m, storageEpoch: 'new-native-epoch' } : m)))
+    } else useApp.setState({ editor: { sessionId: 'another-ime-session', nodeId: child.id, field: 'notes', baseText: '', draft: 'New session content', composing: false } })
+  }
+  await Bun.sleep(580);await withStorageWrite(() => {})
+  assert.equal(storage.getItem(destination), draft)
+  assert.equal(storage.getItem(K.project(id))!.includes('Completed IME obsolete note'), false)
+  if (changed === 'session') assert.equal(useApp.getState().editor?.draft, 'New session content')
+  useApp.getState().cancelEdit();await withStorageWrite(() => {})
+})
+
+it('P1 IME native protection appearing between recovery retries retains the journal and first destination', async () => {
+  const { storage, id, destination, native, child, K } = await nativeRestoreFixture()
+  const protectedResponse = native.result
+  native.result = { ok: true }
+  assert.equal(await useApp.getState().restoreTrash(trashList()[0]), true)
+  assert.equal(await useApp.getState().openProject(id), true)
+  assert.equal(await useApp.getState().setSettings({ autosaveEnabled: false }), true)
+  finishNativeNotesIME(child.id, 'Recover this completed IME note')
+  await Bun.sleep(580);await withStorageWrite(() => {})
+  useApp.setState({ editor: null, saveStatus: 'clean' })
+  const candidates = collectRecoveryCandidates()
+  assert.equal(candidates[0].draft?.draft_text, 'Recover this completed IME note')
+  useApp.setState({ recovery: { open: true, candidates } })
+  const write = storage.setItem
+  let targetKey = ''
+  storage.setItem = (key, value) => {
+    if (key.startsWith('omm.project.') && key !== K.project(id)) targetKey = key
+    if (key === K.registry) throw Error('TEST_IME_METADATA')
+    write(key, value)
+  }
+  try { assert.equal(await useApp.getState().applyRecovery(0, true), false) }
+  finally { storage.setItem = write }
+  assert.ok(targetKey, JSON.stringify(useApp.getState().toasts))
+  const firstPayload = storage.getItem(targetKey)
+  // Publish protection over the actual completed journal at its current key.
+  const payload = JSON.parse((protectedResponse as { protectionRaw: string }).protectionRaw)
+  payload[0].journalKey = destination
+  payload[0].journal = await sha256Hex(storage.getItem(destination)!)
+  native.result = { ok: true, protectionRaw: JSON.stringify(payload) }
+  const before = storage.dump()
+  assert.equal(await useApp.getState().applyRecovery(0, true), false)
+  assert.deepEqual(storage.dump(), before)
+  assert.equal(storage.getItem(targetKey), firstPayload)
+  assert.equal(useApp.getState().recovery.candidates[0], candidates[0])
+})
+
+it.each(['protected', 'unavailable'] as const)('JR3 failed metadata keeps notes journal when native becomes %s', async mode => {
+  const { storage, id, native, child, destination, K } = await nativeRestoreFixture()
+  native.result = { ok: true }
+  assert.equal(await useApp.getState().restoreTrash(trashList()[0]), true)
+  assert.equal(await useApp.getState().openProject(id), true)
+  assert.equal(await useApp.getState().setSettings({ autosaveEnabled: false }), true)
+  const initial = useApp.getState().doc!, originalNote = initial.topics.find(t => t.id === child.id)!.notes
+  assert.equal(useApp.getState().dispatch({ type: 'setProps', id: child.id, before: { notes: originalNote }, after: { notes: 'JR3 unsaved base' } }, 'Existing note edit'), true)
+  useApp.getState().startEdit(child.id, 'notes')
+  const st = useApp.getState(), editor = st.editor!
+  const journal = JSON.stringify({ journal_schema_version: 1, project_id: id, project_created_at: st.doc!.created_at,
+    editor_session_id: editor.sessionId, node_id: child.id, field: 'notes', base_document_revision: st.doc!.document_revision,
+    base_field_value: editor.baseText, draft_text: 'Intermediate protected note', timestamp: st.doc!.updated_at })
+  storage.setItem(destination, journal)
+  finishNativeNotesIME(child.id, editor.baseText)
+  await withStorageWrite(() => {});await Bun.sleep(10)
+  const write = storage.setItem
+  storage.setItem = (key, value) => { if (key === K.registry) throw Error('TEST_JR3_METADATA');write(key, value) }
+  try { assert.equal((await useApp.getState().saveNow(true)).kind, 'error') }
+  finally { storage.setItem = write }
+  const proof = useApp.getState()._notesSaveVerification, before = storage.dump()
+  const epoch = loadRegistry().find(m => m.id === id)!.storageEpoch
+  native.result = mode === 'unavailable' ? { ok: false } : { ok: true, protectionRaw: JSON.stringify([{ id, deletionId: 'jr3-late-native',
+    createdAt: initial.created_at, storageEpoch: epoch, journalKey: destination, journal: await sha256Hex(journal), backups: [], session: null }]) }
+  useApp.getState().cancelEdit();await withStorageWrite(() => {});await Bun.sleep(10)
+  assert.deepEqual(storage.dump(), before)
+  assert.equal(storage.getItem(destination), journal)
+  assert.deepEqual(useApp.getState()._notesSaveVerification, proof)
+  assert.equal(effectiveSaveStatus(useApp.getState()), 'error')
+  if (mode === 'unavailable') {
+    native.result = { ok: true }
+    assert.equal((await useApp.getState().saveNow()).kind, 'saved')
+    assert.equal(storage.getItem(destination), null)
+    assert.equal(useApp.getState()._notesSaveVerification, null)
+  }
 })

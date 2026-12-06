@@ -1561,7 +1561,7 @@ export function CanvasView() {
   useEffect(() => {
     const kd = (e: KeyboardEvent) => {
       const st = useApp.getState()
-      if (e.defaultPrevented || e.isComposing || st.transitionBusy || st.leavePrompt || document.querySelector('[role="dialog"]') || (e.target as HTMLElement)?.closest?.('[role="menu"], button, input, textarea, select, [data-omm-control]')) return
+      if (e.defaultPrevented || e.isComposing || st.transitionBusy || st.leavePrompt || st.layoutPickerOpen || document.querySelector('[role="dialog"]') || (e.target as HTMLElement)?.closest?.('[role="menu"], button, input, textarea, select, [data-omm-control]')) return
       if (e.key === 'Shift' && itRef.current.kind === 'shape') {
         const { x, y } = itRef.current.pointerScreen
         pointerUpdate.current(x, y, true)
@@ -1615,6 +1615,8 @@ export function CanvasView() {
       onPointerLeave={() => { setHover(null); setEraseCursor(null); setEraseHoverId(null) }}
       onContextMenu={onContextMenu}
       onDoubleClick={(e) => {
+        const st = useApp.getState()
+        if (st.drawMode && st.tool !== 'select') return
         if ((e.target as Element).closest?.('[data-omm-control], button, input, select, textarea, a')) return
         const rect = wrapRef.current!.getBoundingClientRect()
         const w = worldFromScreen(e.clientX - rect.left, e.clientY - rect.top)

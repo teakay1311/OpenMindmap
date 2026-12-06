@@ -14,7 +14,7 @@ import {
   buildImportPreview, ImportPreview, outlineToTopics, remapProject, detectFormat, assertImportSize,
 } from '../lib/io/importers'
 import {
-  ExportOptions, analyzeExport, exportJSON, exportMarkdown, exportOPML, exportTXT,
+  ExportOptions, analyzeExport, exportJSON, exportMarkdown, prepareOPML, exportTXT,
   exportSVG, exportPDF, estimatePNG, planPdfMultipage, download, sanitizeFileName, canvasToBlob, LOSS_REPORT_TEXT,
   exportScopeError,
 } from '../lib/io/exporters'
@@ -378,6 +378,8 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
   const analysis = analysisState.analysis
   const analysisError = analysisState.error
 
+  const opml = useMemo(() => opts.format === 'opml' && !scopeError ? prepareOPML(doc, opts) : null, [doc, opts, scopeError])
+
   const close = () => useApp.getState().closeExport()
   const upd = (patch: Partial<ExportOptions>) => {
     const next = { ...latestOptions.current, ...patch }
@@ -413,7 +415,7 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
       } else if (opts.format === 'md') {
         download(exportMarkdown(snapshot, opts), fileName)
       } else if (opts.format === 'opml') {
-        download(exportOPML(snapshot, opts), fileName)
+        download(opml!.xml, fileName)
       } else if (opts.format === 'txt') {
         download(exportTXT(snapshot, opts), fileName)
       } else if (opts.format === 'svg') {
@@ -492,21 +494,25 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
               <pre className="h-full w-full overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--panel)] p-3 text-[11.5px] leading-relaxed text-[var(--text)]">
                 {opts.format === 'json'
                   ? JSON.stringify({ schema_version: 3, name: doc.name, topics: opts.scope === 'branch' && opts.scopeRootId ? 1 + descendantsOf(doc, opts.scopeRootId).length : doc.topics.length, note: 'JSON đầy đủ — xem trước rút gọn' }, null, 2)
-                  : (opts.format === 'md' ? exportMarkdown(doc, opts) : opts.format === 'opml' ? exportOPML(doc, opts) : exportTXT(doc, opts)).slice(0, 3000)}
+                  : (opts.format === 'md' ? exportMarkdown(doc, opts) : opts.format === 'opml' ? opml!.xml : exportTXT(doc, opts)).slice(0, 3000)}
               </pre>
             )}
             {!analysis && !isImage && <div className="max-w-full px-2 text-center text-[12px] text-[var(--danger)]">{analysisError ?? 'Không có nội dung để xuất'}</div>}
           </div>
+          {opml && opml.removedCharacters > 0 && <p role="status" className="mt-2 text-[11.5px] text-[var(--warning)]">
+            Bản xuất OPML đã loại {opml.removedCharacters} ký tự XML không hợp lệ trong {opml.affectedFields} trường. Dữ liệu nguồn được giữ nguyên.
+            {opml.emptyTitles > 0 && ` Có ${opml.emptyTitles} tiêu đề trở thành rỗng; node và các nhánh con vẫn được giữ, khi nhập lại sẽ dùng tên Chủ đề.`}
+          </p>}
           {/* Outliers */}
           {opts.format !== 'json' && analysis && analysis.outliers.length > 0 && (
             <div className="mt-2 rounded-lg border border-amber-400 bg-amber-400/5 p-2 text-[11.5px]">
               <div className="font-medium">Cảnh báo vùng thừa (outlier) — {analysis.outliers.length} đối tượng:</div>
               {analysis.outliers.slice(0, 5).map((o) => (
                 <div key={o.id} className="mt-1 flex items-center justify-between gap-2">
-                  <span className="text-[var(--text2)]">{o.kind} · cách nội dung ~{o.distance}px</span>
+                  <span className="text-[var(--text2)]">{o.kind} · cách nội dung ~{o.distance}px · {opts.excludedDrawingIds.includes(o.id) ? 'Đã loại' : 'Đang giữ'}</span>
                   <span className="flex gap-1">
-                    <button type="button" className="rounded border border-[var(--border)] px-1.5" onClick={() => upd({ excludedDrawingIds: opts.excludedDrawingIds.filter((x) => x !== o.id) })}>Giữ</button>
-                    <button type="button" className="rounded border border-[var(--border)] px-1.5" onClick={() => upd({ excludedDrawingIds: [...opts.excludedDrawingIds, o.id] })}>Loại khỏi lần xuất</button>
+                    <button type="button" className="rounded border border-[var(--border)] px-1.5" aria-pressed={!opts.excludedDrawingIds.includes(o.id)} onClick={() => upd({ excludedDrawingIds: opts.excludedDrawingIds.filter((x) => x !== o.id) })}>Giữ</button>
+                    <button type="button" className="rounded border border-[var(--border)] px-1.5" aria-pressed={opts.excludedDrawingIds.includes(o.id)} onClick={() => upd({ excludedDrawingIds: [...new Set([...opts.excludedDrawingIds, o.id])] })}>Loại khỏi lần xuất</button>
                   </span>
                 </div>
               ))}
@@ -565,9 +571,8 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
               <Field label="Nền">
                 <Segmented value={opts.background} options={[{ value: 'canvas', label: 'Màu map' }, { value: 'white', label: 'Trắng' }, { value: 'transparent', label: 'Trong suốt' }]} onChange={(v) => upd({ background: v })} />
               </Field>
-              <Field label="Auto Fit + Lề">
+              <Field label="Lề" hint="Bản xuất luôn vừa khít nội dung và phần lề đã chọn.">
                 <Row>
-                  <ToggleField aria-label="Bật Auto Fit" value={opts.autoFit} onChange={(v) => upd({ autoFit: v })} />
                   <NumberInput aria-label="Lề (%)" value={opts.paddingPercent === 'auto' ? null : opts.paddingPercent} min={0} max={10} unit="%" onCommit={(v) => upd({ paddingPercent: v === null ? 'auto' : v })} />
                 </Row>
               </Field>

@@ -94,14 +94,22 @@ export function parseMarkdown(text: string): { roots: OutlineNode[]; warnings: s
   const noteRe = /<!--\s*mindmap-note:start\s+topic-path="([^"]*)"(?:\s+(encoding="json"))?\s*-->\n?([\s\S]*?)<!--\s*mindmap-note:end\s*-->/g
   let m: RegExpExecArray | null
   while ((m = noteRe.exec(joined)) !== null) {
-    // Dedent khối note: cắt min-indent của các dòng không rỗng (dấu cách;
-    // dòng tab giữ nguyên). Trước đây giữ nguyên thụt lề => roundtrip xuất→nhập
-    // cộng dồn khoảng trắng ("Note" => "  Note\n  "). Giữ thụt lề tương đối.
     if (m[2]) {
       const note = JSON.parse(m[3].trim())
       if (typeof note !== 'string') throw new Error('Ghi chú Markdown không hợp lệ')
       noteMap.set(m[1], note)
-    } else noteMap.set(m[1], dedentNote(m[3]))
+    } else {
+      // Canonical notes use exactly the opening marker's wrapper indent.
+      // Preserve content whitespace, including blank lines and trailing newlines.
+      const lineStart = joined.lastIndexOf('\n', m.index - 1) + 1
+      const indent = joined.slice(lineStart, m.index)
+      const body = m[3]
+      const framing = '\n' + indent
+      const content = body.endsWith(framing) ? body.slice(0, -framing.length) : null
+      const rows = content?.split('\n')
+      const canonical = /^[ \t]*$/.test(indent) && rows?.every(line => line.startsWith(indent))
+      noteMap.set(m[1], canonical ? rows!.map(line => line.slice(indent.length)).join('\n') : dedentNote(body))
+    }
   }
   if (noteMap.size) warnings.push(`Đã nhận ${noteMap.size} ghi chú theo marker mindmap-note (MindMap-MD-1).`)
 

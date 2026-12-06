@@ -5,6 +5,7 @@ import {
   commitAndFlushNativeClose,
   discardAndPrepareNativeClose,
   cancelNativeClose,
+  effectiveSaveStatus,
 } from '../store'
 import {
   buildCatalogItems,
@@ -119,7 +120,7 @@ export function mountNativeBridge(): () => void {
       if (typeof req.expectedProjectGeneration === 'number' && req.expectedProjectGeneration !== st.generation) {
         return { ok: false, handled: false, reason: 'stale_generation', generation: st.generation, state: currentSnap }
       }
-      if (st.transitionBusy || st.leavePrompt || hasBlockingDialogOpen()) {
+      if (st.transitionBusy || st.leavePrompt || st.layoutPickerOpen || hasBlockingDialogOpen()) {
         return { ok: false, handled: false, reason: 'ui_locked', generation: st.generation, state: currentSnap }
       }
 
@@ -158,9 +159,12 @@ export function mountNativeBridge(): () => void {
   const unsubStore = useApp.subscribe((state, previous) => {
     if (state.doc !== previous.doc || state.registry !== previous.registry || state.selection !== previous.selection
       || state.generation !== previous.generation || state.saveStatus !== previous.saveStatus
+      || effectiveSaveStatus(state) !== effectiveSaveStatus(previous)
       || state.transitionBusy !== previous.transitionBusy || state.leavePrompt !== previous.leavePrompt
       || !!state.editor !== !!previous.editor || (state.editor?.draft !== state.editor?.baseText) !== (previous.editor?.draft !== previous.editor?.baseText)
       || (state.crosslinkEditor?.text !== state.crosslinkEditor?.base) !== (previous.crosslinkEditor?.text !== previous.crosslinkEditor?.base)
+      || state.editor?.composing !== previous.editor?.composing
+      || state.layoutPickerOpen !== previous.layoutPickerOpen
       || state.crosslinkEditor?.composing !== previous.crosslinkEditor?.composing
       || state.past !== previous.past || state.future !== previous.future || state.toasts !== previous.toasts
       || state.sidebar !== previous.sidebar || state.inspectorOpen !== previous.inspectorOpen
