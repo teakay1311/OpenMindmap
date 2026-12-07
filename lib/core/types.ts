@@ -446,9 +446,29 @@ export function validTopicUrl(value: string | null | undefined): string | null {
   } catch { return null }
 }
 
+/** ISO date-time at import boundaries; keep the supplied spelling/offset intact. */
+export function validProjectTimestamp(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-](\d{2}):(\d{2}))$/.exec(value)
+  if (!match || !Number.isFinite(Date.parse(value))) return false
+  const [, year, month, day, hour, minute, second] = match.map(Number)
+  const days = [31, year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+  return month >= 1 && month <= 12 && day >= 1 && day <= days && hour < 24 && minute < 60 && second < 60
+    && Number(match[7] ?? 0) < 24 && Number(match[8] ?? 0) < 60
+}
+
+export function assertProjectTimestamps(doc: Pick<ProjectDocV3, 'created_at' | 'updated_at'>): void {
+  for (const field of ['created_at', 'updated_at'] as const) {
+    if (!validProjectTimestamp(doc[field])) throw new Error(`Ngày giờ ${field} không hợp lệ`)
+  }
+}
+
 export function parseProjectJSON(jsonText: string, { storedDepth = false } = {}): ParseResult {
   const data = JSON.parse(jsonText) as Record<string, unknown>
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Tệp dự án không hợp lệ')
+  if (!storedDepth) for (const field of ['created_at', 'updated_at'] as const) {
+    if (data[field] !== undefined && !validProjectTimestamp(data[field])) throw new Error(`Ngày giờ ${field} không hợp lệ`)
+  }
   const svRaw = data.schema_version ?? data.version ?? 3
   if (typeof svRaw !== 'number' || !Number.isFinite(svRaw)) throw new Error('schema_version không hợp lệ')
   if (data.project_id !== undefined && (typeof data.project_id !== 'string' || !data.project_id.trim())) throw new Error('ID dự án không hợp lệ')
@@ -584,6 +604,7 @@ export function assertProjectReferences(doc: ProjectDocV3): void {
 
 /** Shared by preview and the two import commits; never rewrites the input. */
 export function assertValidImportedProject(doc: ProjectDocV3, { storedDepth = false } = {}): void {
+  if (!storedDepth) assertProjectTimestamps(doc)
   if (!Array.isArray(doc.topics) || !Array.isArray(doc.assets) || !Array.isArray(doc.drawings) || !Array.isArray(doc.crosslinks)) throw new Error('Cấu trúc dự án không hợp lệ')
   if (typeof doc.project_id !== 'string' || !doc.project_id.trim()) throw new Error('ID dự án không hợp lệ')
   if (doc.topics.length > LIMITS.nodes) throw new Error('Tệp vượt giới hạn số node')

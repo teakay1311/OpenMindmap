@@ -210,11 +210,12 @@ export function Segmented<T extends string>({ value, options, onChange, disabled
 }
 
 /** Color picker: palette + HEX + opacity; Apply explicit (03.4) */
-export function ColorField({ value, onCommit, disabled, allowAlpha = true, hint, mixed, 'aria-label': ariaLabel }: {
+export function ColorField({ value, onCommit, disabled, allowAlpha = true, allowClear = true, hint, mixed, 'aria-label': ariaLabel }: {
   value: string | null
   onCommit: (hex: string | null) => void
   disabled?: boolean
   allowAlpha?: boolean
+  allowClear?: boolean
   hint?: string
   mixed?: boolean
   'aria-label'?: string
@@ -223,6 +224,7 @@ export function ColorField({ value, onCommit, disabled, allowAlpha = true, hint,
   const [open, setOpen] = useState(false)
   const [hex, setHex] = useState(value ?? '#17635D')
   const [alpha, setAlpha] = useState(100)
+  const alphaEdited = useRef(false)
   const anchor = useRef<HTMLButtonElement>(null)
   const popover = useRef<HTMLSpanElement>(null)
   const close = () => { setOpen(false); anchor.current?.focus() }
@@ -258,6 +260,7 @@ export function ColorField({ value, onCommit, disabled, allowAlpha = true, hint,
   const palette = ['#13201E', '#334155', '#617571', '#94A3B8', '#C63A32', '#E87930', '#D97706', '#166E4E', '#17635D', '#74D7C5', '#0EA5E9', '#2563EB', '#4F46E5', '#8B5CF6', '#EC4899', '#F4F7F6', '#FFFFFF', 'transparent']
   const apply = (h: string, a = alpha) => {
     if (h === 'transparent') { if (allowAlpha) onCommit('transparent'); close(); return }
+    if (value === 'transparent' && !alphaEdited.current && h.length === 7) a = 100
     onCommit(allowAlpha && a < 100 ? h.slice(0, 7) + Math.round((a / 100) * 255).toString(16).padStart(2, '0') : h.slice(0, 7))
     close()
   }
@@ -273,7 +276,7 @@ export function ColorField({ value, onCommit, disabled, allowAlpha = true, hint,
         ref={anchor}
         type="button"
         disabled={disabled}
-        onClick={() => { if (!open) { setAlpha(100); updateHex(value === 'transparent' ? '#00000000' : value ?? '#17635D') }; setOpen(!open) }}
+        onClick={() => { if (!open) { alphaEdited.current = false; setAlpha(100); updateHex(value === 'transparent' ? '#00000000' : value ?? '#17635D') }; setOpen(!open) }}
         className="relative h-7 w-9 overflow-hidden rounded-md border border-[var(--border)] disabled:opacity-50"
         style={{ background: !mixed && value ? hexToCss(value) : 'repeating-conic-gradient(#cbd5e1 0% 25%, #fff 0% 50%) 50% / 8px 8px' }}
         aria-label={mixed ? `${baseLabel} (nhiều giá trị)` : `Chọn ${baseLabel.toLowerCase()}`}
@@ -290,17 +293,17 @@ export function ColorField({ value, onCommit, disabled, allowAlpha = true, hint,
               ))}
             </span>
             <span className="mt-2 flex items-center gap-1.5">
-              <input value={hex} aria-label="Mã màu hex" onChange={(e) => updateHex(e.target.value)} className={`h-7 min-w-0 flex-1 rounded border px-1.5 text-[12px] ${validHex ? 'border-[var(--border)]' : 'border-[var(--danger)]'} bg-[var(--panel)] text-[var(--text)]`} placeholder="#RRGGBB" />
+              <input value={hex} aria-label="Mã màu hex" onChange={(e) => { if (/^#[0-9a-f]{8}$/i.test(e.target.value)) alphaEdited.current = true; updateHex(e.target.value) }} className={`h-7 min-w-0 flex-1 rounded border px-1.5 text-[12px] ${validHex ? 'border-[var(--border)]' : 'border-[var(--danger)]'} bg-[var(--panel)] text-[var(--text)]`} placeholder="#RRGGBB" />
               <button type="button" onClick={() => validHex && apply(hex)} className="h-7 shrink-0 whitespace-nowrap rounded bg-[var(--accent)] px-2.5 text-[11.5px] font-medium text-[var(--onAccent)] hover:bg-[var(--accentStrong)]" disabled={!validHex}>Áp dụng</button>
             </span>
             {allowAlpha && (
               <span className="mt-2 flex items-center gap-2">
                 <span className="shrink-0 whitespace-nowrap text-[11px] text-[var(--text2)]">Độ mờ</span>
-                <input type="range" min={0} max={100} value={alpha} aria-label="Độ mờ màu (%)" onChange={(e) => setAlpha(Number(e.target.value))} className="min-w-0 flex-1 accent-[var(--accent)]" />
+                <input type="range" min={0} max={100} value={alpha} aria-label="Độ mờ màu (%)" onChange={(e) => { alphaEdited.current = true; setAlpha(Number(e.target.value)) }} className="min-w-0 flex-1 accent-[var(--accent)]" />
                 <span className="text-[11px] tabular-nums text-[var(--text2)]">{Math.round(alpha)}%</span>
               </span>
             )}
-            {value !== null && (
+            {allowClear && value !== null && (
               <button type="button" onClick={() => { onCommit(null); close() }} className="mt-2 w-full rounded border border-[var(--border)] py-1 text-[11.5px] text-[var(--text2)] hover:bg-[var(--hover)]">Xóa override (kế thừa)</button>
             )}
           </span>

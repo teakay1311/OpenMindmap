@@ -520,7 +520,7 @@ function Sidebar({ width }: { width: number }) {
   const [ctx, setCtx] = useState<{ x: number; y: number; target: ProjectRenameTarget } | null>(null)
   const list = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return visibleRegistry(registry).sort((a, b) => (b.lastOpened > a.lastOpened ? 1 : -1)).filter((m) => !q || (m.name ?? m.id).toLowerCase().includes(q))
+    return visibleRegistry(registry).sort((a, b) => (b.lastOpened > a.lastOpened ? 1 : b.lastOpened < a.lastOpened ? -1 : 0)).filter((m) => !q || (m.name ?? m.id).toLowerCase().includes(q))
   }, [registry, query])
 
   useLayoutEffect(() => {
@@ -582,9 +582,11 @@ function Sidebar({ width }: { width: number }) {
               <div
                 key={m.id}
                 tabIndex={0}
+                data-omm-control
                 data-project-transition onClick={() => useApp.getState().openProject(m.id)}
                 onKeyDown={e => {
                   if (e.target !== e.currentTarget) return
+                  if (['Enter', 'F2', 'Delete', 'Backspace'].includes(e.key)) { e.preventDefault(); e.stopPropagation() }
                   if (e.key === 'F2') { e.preventDefault(); setRenaming(captureProjectRenameTarget(m)) }
                   else if (e.key === 'Enter') { e.preventDefault(); void useApp.getState().openProject(m.id) }
                 }}

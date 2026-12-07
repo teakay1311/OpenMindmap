@@ -5,6 +5,7 @@
  * ============================================================ */
 'use client'
 import DOMPurify from 'dompurify'
+import { version as appVersion } from '../package.json'
 import { decodeEmbeddedBitmap } from '../lib/io/images'
 import { inspectNativeImportId } from '../lib/storage/persistence'
 
@@ -159,17 +160,18 @@ export function ImportDialog() {
     }
   }
 
+  const effectiveName = [name, preview?.nativeDoc?.name, preview?.suggestedName, preview?.fileName.replace(/(?:\.mindmap)?\.[^.]+$/i, ''), 'Dự án nhập'].find(value => value?.trim())!.trim()
   const nativeCollision = useMemo(() => {
     if (!preview?.nativeDoc || jsonMode !== 'open') return null
     try {
-      const candidate = { ...preview.nativeDoc, name: name || preview.nativeDoc.name }
+      const candidate = { ...preview.nativeDoc, name: effectiveName }
       return inspectNativeImportId(candidate, {
         ignoreUpdatedAt: preview.synthesizedUpdatedAt, normalizedV3RevisionZero: preview.normalizedV3RevisionZero,
       })
     } catch (e) {
       return { kind: 'collision' as const, reason: 'unreadable_target' as const, message: e instanceof Error ? e.message : 'Không kiểm tra được dữ liệu lưu trữ' }
     }
-  }, [preview, jsonMode, name])
+  }, [preview, jsonMode, effectiveName])
 
   if (!open) return null
   return (
@@ -188,18 +190,18 @@ export function ImportDialog() {
               try {
                 let ok = false
                 if (preview.nativeDoc && jsonMode === 'open') {
-                  const candidate = { ...preview.nativeDoc, name: name || preview.nativeDoc.name }
+                  const candidate = { ...preview.nativeDoc, name: effectiveName }
                   ok = await st.openNativeDoc(candidate, {
                     taskId: importTaskId.current, ignoreUpdatedAt: preview.synthesizedUpdatedAt,
                     normalizedV3RevisionZero: preview.normalizedV3RevisionZero,
                   })
                   if (!ok) setCommitError('Không thể mở dự án giữ nguyên ID (có xung đột hoặc lỗi lưu). Hãy kiểm tra thông báo hoặc chọn "Nhập thành dự án mới (remap ID)".')
                 } else if (preview.nativeDoc) {
-                  ok = await st.importOutline({ ...remapProject(preview.nativeDoc), name: name || preview.suggestedName })
+                  ok = await st.importOutline({ ...remapProject(preview.nativeDoc), name: effectiveName })
                   if (!ok) setCommitError('Tạo dự án mới từ JSON thất bại.')
                 } else {
                   const { topics, centralId } = outlineToTopics(preview.roots)
-                  const base = newProjectDoc(name || preview.suggestedName)
+                  const base = newProjectDoc(effectiveName)
                   const doc: ProjectDocV3 = {
                     ...base,
                     central_topic_id: centralId,
@@ -894,7 +896,7 @@ export function AboutDialog({ open, onClose }: { open: boolean; onClose: () => v
           <img src="/openmindmap-logo-v4.png" alt="OpenMindmap" className="h-12 w-12 rounded-2xl shadow-sm" />
           <div>
             <div className="text-[15px] font-semibold">OpenMindmap (MindMap App V3.5 Web)</div>
-            <div className="text-[12px] text-[var(--text2)]">Phiên bản 3.5.0-web · UI tiếng Việt · offline-first</div>
+            <div className="text-[12px] text-[var(--text2)]">Phiên bản {appVersion} · UI tiếng Việt · offline-first</div>
           </div>
         </div>
         <p className="text-[12.5px] leading-relaxed text-[var(--text2)]">

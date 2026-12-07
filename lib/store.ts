@@ -8,7 +8,7 @@
 import { create } from 'zustand'
 import { fitChangedFixedNodes, buildScene } from './scene/scene'
 import {
-  ProjectDocV3, Topic, newProjectDoc, getTheme, uuid, newTopic, LayoutKind, defaultLayout, isManualLayout, assertUniqueTopicIds, assertValidImportedProject, LIMITS, topicDepths,
+  ProjectDocV3, Topic, newProjectDoc, getTheme, uuid, newTopic, LayoutKind, defaultLayout, isManualLayout, assertUniqueTopicIds, assertValidImportedProject, validProjectTimestamp, LIMITS, topicDepths,
 } from './core/types'
 import { Command, applyCommand, deletionIds, cmdBuilders, makeChildTopic } from './core/commands'
 import { getTopic, descendantsOf, childrenOf, subtreeSize, isDescendantOrSelf } from './core/tree'
@@ -111,7 +111,6 @@ export interface AppState {
   recovery: { open: boolean; candidates: RecoveryCandidate[] }
   confirm: { message: string; detail?: string; danger?: boolean; onOk: () => void | boolean | Promise<boolean | void> } | null
   layoutPickerOpen: boolean
-  themePickerOpen: boolean
   toasts: Toast[]
   /* internals */
   _autosaveTimer: ReturnType<typeof setTimeout> | null
@@ -180,7 +179,6 @@ export interface AppState {
   applyRecovery: (i: number, asCopy: boolean) => Promise<boolean>
   setConfirm: (c: AppState['confirm']) => void
   setLayoutPicker: (v: boolean) => void
-  setThemePicker: (v: boolean) => void
   toast: (severity: Toast['severity'], text: string, detail?: string) => void
   dismissToast: (id: string) => void
   /* helpers */
@@ -255,7 +253,6 @@ export const useApp = create<AppState>((set, get) => ({
   recovery: { open: false, candidates: [] },
   confirm: null,
   layoutPickerOpen: false,
-  themePickerOpen: false,
   toasts: [],
   _autosaveTimer: null,
   _journalTimer: null,
@@ -409,7 +406,7 @@ export const useApp = create<AppState>((set, get) => ({
       const copy = { ...structuredClone(src), project_id: uuid(), name: uniqueName(`${src.name} (bản sao)`, st.registry.map(m => m.name)), document_revision: 1 }
       const key = 'duplicate:' + id
       const copyId = pendingCandidates.get(key)?.doc.project_id ?? copy.project_id
-      const ok = await writeCandidate(key, copy, false)
+      const ok = await writeCandidate(key, copy, false, false, null, undefined, legacyCopySource(src, id, st))
       if (ok) st.toast('success', 'Đã nhân bản dự án', get().registry.find(m => m.id === copyId)?.name)
       return ok
     } catch (e) { reportError('Nhân bản thất bại', e); return false }
@@ -934,7 +931,7 @@ export const useApp = create<AppState>((set, get) => ({
       if (!link || (link.label ?? '') !== draft.base) throw new Error('Nhãn đường nối đã thay đổi. Bản nháp vẫn được giữ.')
       link.label = draft.text || null
     }
-    const ok = await writeCandidate('saveas:' + st.generation, copy, true)
+    const ok = await writeCandidate('saveas:' + st.generation, copy, true, false, null, undefined, legacyCopySource(st.doc, st.doc.project_id, st))
     if (ok) get().toast('success', 'Đã lưu thành bản sao mới', get().doc!.name)
     return ok
   }, true),
@@ -1237,7 +1234,7 @@ export const useApp = create<AppState>((set, get) => ({
           settleRemovedNotesJournal(c.projectId, journalKey)
         }
       }
-      if (!await writeCandidate(key, doc, true, true, copy ? null : c.baseRaw!, { beforeSave, beforeLockedSave, afterSave })) return false
+      if (!await writeCandidate(key, doc, true, true, copy ? null : c.baseRaw!, { beforeSave, beforeLockedSave, afterSave }, copy ? legacyCopySource(c.doc, c.projectId) : undefined)) return false
       pendingCandidates.delete(key)
       const candidates = get().recovery.candidates.filter(candidate => candidate !== c)
       set({ recovery: { open: candidates.length > 0, candidates } })
@@ -1247,7 +1244,6 @@ export const useApp = create<AppState>((set, get) => ({
   },
   setConfirm: (c) => set({ confirm: c }),
   setLayoutPicker: (v) => set({ layoutPickerOpen: v }),
-  setThemePicker: (v) => set({ themePickerOpen: v }),
   toast: (severity, text, detail) => {
     const id = uuid()
     set({ toasts: [...get().toasts.slice(-4), { id, severity, text, detail }] })
@@ -1730,7 +1726,40 @@ function enqueueDraft(st: AppState, journal: DraftJournalRecord, committed = fal
     if (draftWrites.get(id) === write) draftWrites.delete(id)
   })
 }
-const pendingCandidates = new Map<string, { doc: ProjectDocV3; raw: string | null }>()
+interface LegacyCopySource { proof: string; verify: (protection?: TransferRecoveryProtection) => void }
+const pendingCandidates = new Map<string, { doc: ProjectDocV3; raw: string | null; copyProof?: string }>()
+
+/** Only explicit copies may normalize malformed legacy dates; never rewrite their source. */
+function legacyCopySource(doc: ProjectDocV3, id: string, state?: AppState): LegacyCopySource | undefined {
+  if (validProjectTimestamp(doc.created_at) && validProjectTimestamp(doc.updated_at)) return undefined
+  const raw = projectRaw(id)
+  const meta = JSON.stringify(rawRegistryEntry(id))
+  const active = state?.doc?.project_id === id ? state : undefined
+  if (state && (!raw || !readStoredProject(raw, id))) throw new Error('Không xác minh được nguồn bản sao.')
+  assertRegistryTarget(id, readStoredProject(raw, id))
+  if (active) {
+    assertRegistryTarget(id, doc)
+    if (loadRegistry().find(row => row.id === id)?.storageEpoch !== projectEpoch(active, id)) throw new Error('Thế hệ nguồn bản sao đã thay đổi.')
+  }
+  const proof = JSON.stringify([id, raw, meta, doc, active?.generation, active?.editor, active?.crosslinkEditor])
+  return { proof, verify: protection => {
+    const current = useApp.getState()
+    if (protection?.unavailable) throw new Error('Chưa xác minh được bằng chứng bảo vệ Transfer.')
+    assertProjectNotRestoring(id, protection)
+    const metadata = loadRegistry().find(row => row.id === id)
+    const keys = ['journal', 'backup'] as const
+    if (metadata?.pendingNativeOpen || keys.some(kind => {
+      const scoped = metadata?.storageEpoch ? generationAuxiliaryKey(kind, id, metadata.storageEpoch) : STORAGE_KEYS[kind](id)
+      return [STORAGE_KEYS[kind](id), scoped].some(key => isAuxiliaryProtected(kind, key, localStorage.getItem(key), protection))
+    })) throw new Error('Nguồn bản sao đang được bảo vệ. Dữ liệu vẫn được giữ nguyên.')
+    assertRegistryTarget(id, readStoredProject(projectRaw(id), id))
+    if (projectRaw(id) !== raw || JSON.stringify(rawRegistryEntry(id)) !== meta
+      || active && (current.generation !== active.generation || current.doc !== active.doc
+        || current.editor !== active.editor || current.crosslinkEditor !== active.crosslinkEditor)) {
+      throw new Error('Nguồn bản sao đã thay đổi. Dữ liệu gốc và bản ghi dở vẫn được giữ.')
+    }
+  } }
+}
 const verifiedNativeWrites = new Map<string, NativeComparisonOptions & { projectId: string; candidateRaw: string; proof: NativeOpenProof }>()
 
 function reportError(title: string, error: unknown) {
@@ -1841,15 +1870,31 @@ async function openStored(id: string, opened: boolean, registryUnavailable = fal
   return withStorageWrite(() => open(true))
 }
 async function writeCandidate(key: string, doc: ProjectDocV3, makeActive: boolean, keep = false, expected: string | null = null, hooks?: Pick<NonNullable<Parameters<typeof persistProject>[2]>,
-    'beforeSave' | 'beforeLockedSave' | 'afterSave'>): Promise<boolean> {
+    'beforeSave' | 'beforeLockedSave' | 'afterSave'>, copySource?: LegacyCopySource): Promise<boolean> {
   assertUniqueTopicIds(doc.topics)
   let candidate = pendingCandidates.get(key)
   if (!candidate) {
-    candidate = { doc: structuredClone(doc), raw: expected }
+    const copy = structuredClone(doc)
+    if (copySource) {
+      const timestamp = new Date().toISOString()
+      if (!validProjectTimestamp(copy.created_at)) copy.created_at = timestamp
+      if (!validProjectTimestamp(copy.updated_at)) copy.updated_at = timestamp
+    }
+    candidate = { doc: copy, raw: expected, copyProof: copySource?.proof }
     pendingCandidates.set(key, candidate)
   }
-  candidate.doc = { ...structuredClone(doc), project_id: candidate.doc.project_id, name: candidate.doc.name }
-  const r = await persistProject(candidate.doc, candidate.raw, { activate: makeActive, ...hooks })
+  if (candidate.copyProof !== copySource?.proof) throw new Error('Nguồn của lần sao chép đang dở đã thay đổi. Bản ghi dở vẫn được giữ.')
+  candidate.doc = { ...structuredClone(doc), project_id: candidate.doc.project_id, name: candidate.doc.name,
+    ...(copySource ? { created_at: candidate.doc.created_at, updated_at: candidate.doc.updated_at } : {}) }
+  let protection: TransferRecoveryProtection | undefined
+  const r = await persistProject(candidate.doc, candidate.raw, { activate: makeActive, ...hooks,
+    ...(copySource ? {
+      beforeLockedSave: async () => {
+        protection = hasNativeTransferBridge() ? await readTransferRecoveryProtection() : undefined
+        await hooks?.beforeLockedSave?.()
+      },
+      beforeSave: () => { copySource.verify(protection); hooks?.beforeSave?.() },
+    } : {}) })
   if (r.kind === 'error' && r.writtenRaw !== undefined) {
     candidate.raw = r.writtenRaw
     if (useApp.getState().doc?.project_id === candidate.doc.project_id) useApp.setState({ persistedRaw: r.writtenRaw, saveStatus: 'error', saveError: r.message })

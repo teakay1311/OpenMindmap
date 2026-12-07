@@ -2349,3 +2349,123 @@ test.each([
     expect(memory.get(projectKey)).toBe(raw)
   } finally { localStorage.setItem = write }
 })
+
+// P2: URL badge changes must participate in Fixed geometry's atomic command.
+async function fixedUrlFixture(url: string | null = 'javascript:alert(1)') {
+  Object.assign(document, { createElement: () => ({ getContext: () => ({
+    font: '', save() {}, restore() {}, textAlign: 'center', textBaseline: 'alphabetic',
+    measureText(text: string) { const width = [...text].length * 8; return { width, actualBoundingBoxLeft: width / 2, actualBoundingBoxRight: width / 2, actualBoundingBoxAscent: 13, actualBoundingBoxDescent: 4 } },
+  }) }) })
+  const { buildScene } = await import('../lib/scene/scene')
+  const doc = structuredClone(app.getState().doc!), child = doc.topics[1]
+  child.text = 'X'; child.notes = null; child.url = url
+  child.style.box_style = { shape: 'rect', size_mode: 'fixed', width_world: 120, height_world: 32 }
+  doc.topics.push(newTopic({ id: 'linked', parent_id: doc.central_topic_id, text: 'Linked', notes: 'Keep notes', checkbox: false }))
+  doc.topics.push(newTopic({ id: 'child-leaf', parent_id: child.id, text: 'Keep hierarchy' }))
+  doc.assets.push({ id: 'p2-image', mime: 'image/png', width: 1, height: 1, hash: 'p2-image', data_url: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==' })
+  doc.topics.find(t => t.id === 'linked')!.image = { asset_id: 'p2-image', fit: 'contain', placement: 'above', width_fraction: .5 }
+  doc.crosslinks.push({ id: 'p2-link', source: 'child-leaf', target: 'linked', label: 'Keep crosslink' })
+  doc.drawings.push({ id: 'p2-drawing', kind: 'pen', points: [{ x: 0, y: 0 }, { x: 20, y: 30 }], color: '#123456', opacity: .5, width_world: 2, layer_order: 0 })
+  child.style.box_style.height_world = buildScene(doc).byId.get(child.id)!.box.h
+  const raw = JSON.stringify(doc)
+  memory.set(K.project(doc.project_id), raw);memory.set(K.registry, JSON.stringify([metaFromDoc(doc)]))
+  app.setState({ doc: null, saveStatus: 'none', persistedRaw: null })
+  expect(await app.getState().openProject(doc.project_id)).toBe(true)
+  return structuredClone(app.getState().doc!)
+}
+function changeFixedUrl(url: string | null) {
+  const before = app.getState().doc!.topics[1].url
+  return app.getState().dispatch({ type: 'setProps', id: 'child', before: { url: before }, after: { url } }, 'URL')
+}
+
+for (const previous of [null, 'javascript:alert(1)']) test(`P2 Fixed URL ${previous} to HTTPS saves geometry with one command`, async () => {
+  const { buildScene } = await import('../lib/scene/scene')
+  const before = await fixedUrlFixture(previous)
+  expect(changeFixedUrl('https://example.com')).toBe(true)
+  const changed = structuredClone(app.getState().doc!), child = changed.topics[1]
+  expect(child.style.box_style!.height_world).toBe(buildScene(changed).byId.get(child.id)!.box.h)
+  expect(child.style.box_style!.height_world!).toBeGreaterThan(before.topics[1].style.box_style!.height_world!)
+  expect(changed.document_revision).toBe(before.document_revision + 1);expect(app.getState().past).toHaveLength(1)
+  expect({ ...changed, updated_at: before.updated_at, document_revision: before.document_revision, topics: changed.topics.map(t => t.id === 'child' ? { ...t, url: before.topics[1].url, style: before.topics[1].style } : t) }).toEqual(before)
+  app.getState().undo();expect(app.getState().doc!.topics).toEqual(before.topics)
+  app.getState().redo();expect(app.getState().doc!.topics).toEqual(changed.topics)
+  expect((await app.getState().saveNow(true)).kind).toBe('saved')
+  const saved = JSON.parse(memory.get(K.project(before.project_id))!)
+  expect(saved.topics).toEqual(changed.topics)
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  expect(await app.getState().openProject(before.project_id)).toBe(true)
+  expect(app.getState().doc).toEqual(saved);expect(app.getState().past).toHaveLength(0)
+})
+
+test.each(['payload', 'metadata', 'metadata-reply-lost'] as const)('P2 Fixed URL retries %s without another command or revision', async stage => {
+  const { buildScene } = await import('../lib/scene/scene')
+  const before = await fixedUrlFixture(), sourceRaw = memory.get(K.project(before.project_id))!
+  const metadata = memory.get(K.registry)!
+  const unrelated = newProjectDoc('Other protected data')
+  memory.set(K.journal(unrelated.project_id), 'unrelated journal bytes')
+  memory.set(K.backup(unrelated.project_id), 'unrelated backup bytes')
+  expect(changeFixedUrl('https://example.com')).toBe(true)
+  const snapshot = structuredClone(app.getState().doc!), expected = JSON.stringify(snapshot), history = app.getState().past.length
+  const write = localStorage.setItem
+  localStorage.setItem = (key, value) => {
+    if (key === (stage === 'payload' ? K.project(before.project_id) : K.registry)) {
+      if (stage === 'metadata-reply-lost') write(key, value)
+      throw Error('TEST_P2_WRITE')
+    }
+    write(key, value)
+  }
+  try { expect((await app.getState().saveNow(true)).kind).toBe('error') }
+  finally { localStorage.setItem = write }
+  expect(app.getState().saveStatus).toBe('error')
+  expect(memory.get(K.project(before.project_id))).toBe(stage === 'payload' ? sourceRaw : expected)
+  if (stage === 'metadata') expect(memory.get(K.registry)).toBe(metadata)
+  if (stage === 'metadata-reply-lost') expect(JSON.parse(memory.get(K.registry)!)[0].revision).toBe(snapshot.document_revision)
+  expect(app.getState()._notesSaveVerification).not.toBeNull()
+  expect(app.getState().doc).toEqual(snapshot);expect(app.getState().past).toHaveLength(history)
+  expect((await app.getState().saveNow(true)).kind).toBe('saved')
+  expect(app.getState().saveStatus).toBe('clean');expect(app.getState()._notesSaveVerification).toBeNull()
+  expect(memory.get(K.project(before.project_id))).toBe(expected)
+  expect(app.getState().doc).toEqual(snapshot);expect(app.getState().past).toHaveLength(history)
+  expect(snapshot.topics[1].style.box_style!.height_world).toBe(buildScene(snapshot).byId.get('child')!.box.h)
+  expect(memory.get(K.journal(unrelated.project_id))).toBe('unrelated journal bytes')
+  expect(memory.get(K.backup(unrelated.project_id))).toBe('unrelated backup bytes')
+})
+
+test.each(['https://other.example', null] as const)('P2 Fixed URL %s does not shrink an existing valid frame', async next => {
+  const doc = await fixedUrlFixture('https://example.com'), box = doc.topics[1].style.box_style
+  expect(changeFixedUrl(next)).toBe(true);expect(app.getState().doc!.topics[1].style.box_style).toEqual(box)
+})
+
+test('P2 Fixed URL keeps Auto and undersized legacy frames and rejects over-limit growth', async () => {
+  const { buildScene } = await import('../lib/scene/scene')
+  await fixedUrlFixture()
+  const legacy = structuredClone(app.getState().doc!)
+  legacy.topics[1].style.box_style!.height_world = 24
+  app.setState({ doc: legacy });expect(changeFixedUrl('https://example.com')).toBe(true)
+  expect(app.getState().doc!.topics[1].style.box_style!.height_world).toBe(24)
+  const auto = structuredClone(legacy);auto.topics[1].style.box_style = { size_mode: 'auto' }
+  app.setState({ doc: auto });expect(changeFixedUrl('https://example.com')).toBe(true)
+  expect(app.getState().doc!.topics[1].style.box_style).toEqual({ size_mode: 'auto' })
+  const limit = structuredClone(legacy), node = limit.topics[1]
+  node.style.box_style!.height_world = 24
+  let baseline = buildScene(limit).byId.get(node.id)!.box.h
+  while (baseline < 770) {
+    node.text += '\nX'
+    baseline = buildScene(limit).byId.get(node.id)!.box.h
+  }
+  node.style.text = { padding_world: [10 + 800 - baseline, 14, 10, 14] }
+  node.style.box_style!.height_world = 800
+  expect(buildScene(limit).byId.get(node.id)!.box.h).toBe(800)
+  app.setState({ doc: limit });const history = app.getState().past.length
+  expect(changeFixedUrl('https://example.com')).toBe(false)
+  expect(app.getState().doc).toEqual(limit);expect(app.getState().past).toHaveLength(history)
+})
+
+test('P2 Fixed URL invalid-to-invalid and repeated value leave geometry and no-op history intact', async () => {
+  const before = await fixedUrlFixture(), box = structuredClone(before.topics[1].style.box_style)
+  expect(changeFixedUrl('javascript:other()')).toBe(true)
+  expect(app.getState().doc!.topics[1].style.box_style).toEqual(box)
+  const changed = structuredClone(app.getState().doc!), history = app.getState().past.length
+  expect(changeFixedUrl('javascript:other()')).toBe(true)
+  expect(app.getState().doc).toEqual(changed);expect(app.getState().past).toHaveLength(history)
+})

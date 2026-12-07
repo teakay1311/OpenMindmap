@@ -188,7 +188,7 @@ function titleEditorBox(node: SceneNode, zoom: number, size: { w: number; h: num
 type Intent = 'reparent' | 'reorder' | 'side' | 'detach' | 'move' | 'invalid' | 'cancel' | null
 
 interface Interaction {
-  kind: 'none' | 'pan' | 'marquee' | 'node' | 'handle' | 'stroke' | 'shape' | 'erase' | 'resize'
+  kind: 'none' | 'pan' | 'marquee' | 'node' | 'node-click' | 'handle' | 'stroke' | 'shape' | 'erase' | 'resize'
   startScreen: Pt
   startClient: Pt
   startWorld: Pt
@@ -214,6 +214,7 @@ interface Interaction {
   resizeStart: { w: number; h: number } | null
   resizeNext?: { w: number; h: number }
   delta?: Pt
+  clickSelectionId?: string
 }
 
 type RenderedDrop = {
@@ -908,13 +909,23 @@ export function CanvasView() {
     }
     const hoveredNode = hitNode(w)
     if (hoveredNode) {
-      toggleSelection(hoveredNode.id, e.shiftKey || e.ctrlKey || e.metaKey)
-      let ids = selection.includes(hoveredNode.id) && selection.length > 1 && !e.shiftKey ? selection.filter(id => !!getTopic(doc!, id)) : [hoveredNode.id]
+      const additive = e.shiftKey || e.ctrlKey || e.metaKey
+      const selected = useApp.getState().selection
+      const preserveGroup = !additive && selected.includes(hoveredNode.id)
+      if (!preserveGroup) toggleSelection(hoveredNode.id, additive)
+      const nextSelection = useApp.getState().selection
+      // A modifier that removed the hit node is a selection action, never a drag.
+      if (additive && !nextSelection.includes(hoveredNode.id)) return
+      let ids = (preserveGroup ? selected : [hoveredNode.id]).filter(id => !!getTopic(doc!, id))
       if (doc && isManualLayout(doc.layout.kind) && moveBranchMode) ids = [...new Set(ids.flatMap(id => [id, ...descendantsOf(doc, id).map(t => t.id)]))]
       if (doc && !isManualLayout(doc.layout.kind)) {
         const selected = ids
         ids = selected.filter(id => !selected.some(parent => id !== parent && isDescendantOrSelf(doc, parent, id)))
-        if (ids.includes(doc.central_topic_id) || new Set(ids.map(id => getTopic(doc, id)?.parent_id)).size > 1) return
+        if (ids.includes(doc.central_topic_id) || new Set(ids.map(id => getTopic(doc, id)?.parent_id)).size > 1) {
+          // A forbidden drag can still finish as an ordinary selection click.
+          if (preserveGroup) setIt({ ...base, kind: 'node-click', clickSelectionId: hoveredNode.id })
+          return
+        }
         ids.sort((a, b) => getTopic(doc, a)!.order - getTopic(doc, b)!.order)
       }
       const origins = new Map<string, Pt>()
@@ -937,7 +948,7 @@ export function CanvasView() {
         gesture.current.dragOriginId = hoveredNode.id
         gesture.current.startBox = startBox ? { x: startBox.x, y: startBox.y } : null
       }
-      setIt({ ...base, kind: 'node', ids, originBoxes: origins, balancedStartSide })
+      setIt({ ...base, kind: 'node', ids, originBoxes: origins, balancedStartSide, ...(!additive && preserveGroup ? { clickSelectionId: hoveredNode.id } : {}) })
       return
     }
     const pathCl = hitCrosslinkPath(w)
@@ -1005,6 +1016,9 @@ export function CanvasView() {
     }
 
     switch (cur.kind) {
+      case 'node-click':
+        setIt({ ...cur, moved })
+        return
       case 'pan':
         setCamera({
           x: cur.startCamera.x - (sx - cur.startScreen.x) / camera.zoom,
@@ -1198,8 +1212,11 @@ export function CanvasView() {
     const appSt = useApp.getState()
     if (!doc || appSt.doc !== active.doc || appSt.generation !== active.generation || doc.layout.kind !== active.layoutKind || appSt.tool !== active.tool || appSt.drawMode !== active.drawMode || appSt.transitionBusy || appSt.leavePrompt || appSt.saveStatus === 'conflict') return
     switch (cur.kind) {
+      case 'node-click':
+        if (!movedUp && cur.clickSelectionId) setSelection([cur.clickSelectionId])
+        return
       case 'node': {
-        if (!movedUp) return
+        if (!movedUp) { if (cur.clickSelectionId) setSelection([cur.clickSelectionId]); return }
         if (isManualLayout(doc.layout.kind)) {
           const nx = cur.delta ? cur.delta.x : wUp.x - cur.startWorld.x
           const ny = cur.delta ? cur.delta.y : wUp.y - cur.startWorld.y
@@ -1657,7 +1674,7 @@ export function CanvasView() {
             {/* crosslink paths + arrows (under node boxes) */}
             <CrosslinkPathLayer crosslinks={scene2.crosslinks} />
             {/* nodes — memo per-node: node không đổi hình ảnh không bao giờ re-render */}
-            <NodeLayer nodes={scene2.nodes} onNote={onNoteOpen} onUrl={onUrlOpen} onCheckbox={onCheckboxToggle} />
+            <NodeLayer controlsEnabled={!drawMode || tool === 'select'} nodes={scene2.nodes} onNote={onNoteOpen} onUrl={onUrlOpen} onCheckbox={onCheckboxToggle} />
             {/* crosslink labels (clear of nodes) */}
             <CrosslinkLabelLayer crosslinks={scene2.crosslinks} />
             {/* front drawings (layer_order >= 0) — ẩn tạm nét đang nằm trong vùng quét Tẩy */}
@@ -1984,8 +2001,9 @@ export function CanvasView() {
 /* React.memo cho từng node: kết hợp với object reuse trong buildScene
  * (node không đổi hình ảnh giữ nguyên nhận dạng) → chỉ node thực sự thay đổi
  * mới re-render + ghi DOM. Trước đây 1500 node re-render toàn bộ mỗi thay đổi. */
-const MemoNodeRender = React.memo(function SceneNodeRender({ n, onNote, onUrl, onCheckbox }: {
+const MemoNodeRender = React.memo(function SceneNodeRender({ n, controlsEnabled, onNote, onUrl, onCheckbox }: {
   n: SceneNode
+  controlsEnabled: boolean
   onNote: (id: string) => void
   onUrl: (id: string) => void
   onCheckbox: (id: string) => void
@@ -2013,7 +2031,7 @@ const MemoNodeRender = React.memo(function SceneNodeRender({ n, onNote, onUrl, o
       {n.numbering && <text x={n.numbering.x} y={n.numbering.y + (n.textLineY[0] ?? lineH)} fontFamily="Noto Sans, sans-serif" fontSize={Math.min(n.textStyle.sizePx, 14)} fontWeight={600} fill={n.textStyle.color}>{n.numbering.text}</text>}
       {n.dateText && <text x={n.dateText.x} y={n.dateText.y + 11} fontFamily="Noto Sans, sans-serif" fontSize={10.7} fill={n.textStyle.color} opacity={0.75}>{n.dateText.text}</text>}
       {n.checkbox && (
-        <g data-omm-control onClick={(e) => { e.stopPropagation(); onCheckbox(n.id) }} style={{ cursor: 'pointer' }}>
+        <g data-omm-control onClick={(e) => { e.stopPropagation(); if (controlsEnabled) onCheckbox(n.id) }} style={{ cursor: controlsEnabled ? 'pointer' : undefined, pointerEvents: controlsEnabled ? 'auto' : 'none' }}>
           <rect x={n.checkbox.x} y={n.checkbox.y} width={n.checkbox.size} height={n.checkbox.size} rx={3.5} fill={n.checkbox.checked ? '#2563EB' : n.checkbox.uncheckedFill} stroke={n.checkbox.checked ? '#1D4ED8' : n.checkbox.borderColor} strokeWidth={1.2} />
           {n.checkbox.checked && <path d={`M ${n.checkbox.x + 4} ${n.checkbox.y + n.checkbox.size / 2} l 3.4 3.4 l 6.2 -7`} fill="none" stroke="#fff" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />}
         </g>
@@ -2022,7 +2040,7 @@ const MemoNodeRender = React.memo(function SceneNodeRender({ n, onNote, onUrl, o
       {n.hasNote && (() => {
         const np = n.notePos ?? { x: n.box.x + n.box.w - 10, y: n.box.y + n.box.h - 8 }
         return (
-          <g data-omm-badge="note" transform={`translate(${np.x} ${np.y})`} onClick={(e) => { e.stopPropagation(); onNote(n.id) }} style={{ cursor: 'pointer' }}>
+          <g data-omm-badge="note" transform={`translate(${np.x} ${np.y})`} onClick={(e) => { e.stopPropagation(); if (controlsEnabled) onNote(n.id) }} style={{ cursor: controlsEnabled ? 'pointer' : undefined, pointerEvents: controlsEnabled ? 'auto' : 'none' }}>
             <title>Mở ghi chú</title>
             <path d={NOTE_BADGE_PATH} fill="#F59E0B" stroke="#B45309" strokeWidth={0.6} />
           </g>
@@ -2031,7 +2049,7 @@ const MemoNodeRender = React.memo(function SceneNodeRender({ n, onNote, onUrl, o
       {n.hasUrl && (() => {
         const up = n.urlPos ?? { x: n.box.x + n.box.w - (n.hasNote ? 24 : 10), y: n.box.y + n.box.h - 8 }
         return (
-          <g data-omm-badge="url" transform={`translate(${up.x} ${up.y})`} onClick={(e) => { e.stopPropagation(); onUrl(n.id) }} style={{ cursor: 'pointer' }}>
+          <g data-omm-badge="url" transform={`translate(${up.x} ${up.y})`} onClick={(e) => { e.stopPropagation(); if (controlsEnabled) onUrl(n.id) }} style={{ cursor: controlsEnabled ? 'pointer' : undefined, pointerEvents: controlsEnabled ? 'auto' : 'none' }}>
             <title>Mở liên kết</title>
             <rect x={-7} y={-7} width={14} height={14} fill="transparent" />
             <path d={URL_BADGE_LINK_PATHS[0]} fill="none" stroke="#0284C7" strokeWidth={1.6} strokeLinecap="round" />
@@ -2045,15 +2063,16 @@ const MemoNodeRender = React.memo(function SceneNodeRender({ n, onNote, onUrl, o
 
 /* NodeLayer — memo theo mảng nodes + selectionSet + các callback ổn định.
  * Khi pan/zoom/hover (không đổi doc) thì layer này bị bỏ qua hoàn toàn. */
-const NodeLayer = React.memo(function NodeLayer({ nodes, onNote, onUrl, onCheckbox }: {
+const NodeLayer = React.memo(function NodeLayer({ nodes, controlsEnabled, onNote, onUrl, onCheckbox }: {
   nodes: SceneNode[]
+  controlsEnabled: boolean
   onNote: (id: string) => void
   onUrl: (id: string) => void
   onCheckbox: (id: string) => void
 }) {
   return (
     <>
-      {nodes.map((n) => <MemoNodeRender key={n.id} n={n} onNote={onNote} onUrl={onUrl} onCheckbox={onCheckbox} />)}
+      {nodes.map((n) => <MemoNodeRender key={n.id} n={n} controlsEnabled={controlsEnabled} onNote={onNote} onUrl={onUrl} onCheckbox={onCheckbox} />)}
     </>
   )
 })
@@ -2277,11 +2296,11 @@ function SearchPanel({ revealOn }: { revealOn: (id: string | null) => void }) {
   const currentId = matches[index] ?? null
   // Normalize the cursor in the same render as the changed match list.
   if (cursorId !== currentId) setCursorId(currentId)
-  const previousResult = useRef({ id: currentId, query: search.query })
+  const previousResult = useRef<{ id: string | null; query: string } | null>(null)
   useEffect(() => {
     const previous = previousResult.current
     previousResult.current = { id: currentId, query: search.query }
-    if (previous.query !== search.query || previous.id === currentId) return
+    if (previous?.query === search.query && previous.id === currentId) return
     revealOn(currentId)
     if (currentId) useApp.getState().setSelection([currentId])
   }, [currentId, search.query, revealOn])

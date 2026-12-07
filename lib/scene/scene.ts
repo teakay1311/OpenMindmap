@@ -169,7 +169,7 @@ function measureNodeSinglePass(
   const horizontal = !!t.image && (t.image.placement === 'left' || t.image.placement === 'right')
   const vertical = !!t.image && !horizontal
   const leftW = extrasLeftWidth(t, st, numbering)
-  const badgeCount = (t.notes ? 1 : 0) + (t.url ? 1 : 0)
+  const badgeCount = (t.notes ? 1 : 0) + (validTopicUrl(t.url) ? 1 : 0)
   const badgeReserveW = badgeCount ? (badgeCount === 2 ? 34 : 20) : 0
   const badgeExtraH = badgeCount ? (t.date ? 0 : (isPill || st.box.shape === 'diamond' ? 14 : Math.max(0, 15 - pads[2]))) : 0
   if (t.image?.fit === 'cover' && fixed && image.w > 0 && image.h > 0) {
@@ -357,7 +357,7 @@ export function fitChangedFixedNodes(before: ProjectDocV3, after: ProjectDocV3):
     const effectiveStroke = st.box.stroke !== 'none' ? st.box.strokeWidth : 0
     const a = t.image && doc.assets.find(a => a.id === t.image!.asset_id)
     return JSON.stringify([
-      t.text, text, badges && !!t.notes, badges && !!t.url,
+      t.text, text, badges && !!t.notes, badges && !!validTopicUrl(t.url),
       st.box.shape, effectiveStroke,
       st.box.sizeMode, st.box.width, st.box.height, st.box.minWidth, st.box.minHeight,
       t.image, a && [a.width, a.height], t.icon, t.checkbox != null, t.date, number,
@@ -746,7 +746,7 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
       r: measured.radius,
       effectivePadding: measured.effectivePadding,
       notePos: t.notes ? { x: noteX, y: badgeY } : undefined,
-      urlPos: t.url ? { x: urlX, y: badgeY } : undefined,
+      urlPos: validTopicUrl(t.url) ? { x: urlX, y: badgeY } : undefined,
       fill: st.box.fill,
       stroke: st.box.stroke,
       strokeWidth: st.box.strokeWidth,

@@ -903,7 +903,7 @@ function DrawingTab({ id }: { id: string }) {
   return (
     <div>
       <Field label="Màu">
-        <ColorField value={d.color} allowAlpha={false} onCommit={(v) => v && dispatch({ type: 'modifyDrawing', id, before: { color: d.color }, after: { color: v } }, 'Màu nét vẽ')} />
+        <ColorField value={d.color} allowAlpha={false} allowClear={false} onCommit={(v) => v && dispatch({ type: 'modifyDrawing', id, before: { color: d.color }, after: { color: v } }, 'Màu nét vẽ')} />
       </Field>
       <Field label="Độ dày (0.5–12)">
         <NumberInput value={d.width_world} min={0.5} max={d.kind === 'highlighter' ? 60 : 12} step={0.5} onCommit={(v) => v !== null && dispatch({ type: 'modifyDrawing', id, before: { width_world: d.width_world }, after: { width_world: v } }, 'Độ dày nét')} />

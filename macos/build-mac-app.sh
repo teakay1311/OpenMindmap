@@ -29,6 +29,10 @@ NODE_BIN="${OPENMINDMAP_NODE_BIN:-$(command -v node || true)}"
 [[ -n "$NODE_BIN" && -x "$NODE_BIN" ]] || { echo "Set OPENMINDMAP_NODE_BIN to Node.js $EXPECTED_VERSION arm64" >&2; exit 1; }
 NODE_VERSION="$("$NODE_BIN" -p 'process.version')"
 NODE_ARCH="$("$NODE_BIN" -p 'process.arch')"
+APP_VERSION="$("$NODE_BIN" -p 'require(process.argv[1]).version' "$ROOT_DIR/package.json")"
+PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/macos/Info.plist")"
+[[ "$APP_VERSION" == "$PLIST_VERSION" ]] || { echo "Version mismatch: package $APP_VERSION, Info.plist $PLIST_VERSION" >&2; exit 1; }
+
 [[ "$NODE_VERSION" == "$EXPECTED_VERSION" ]] || { echo "Expected Node $EXPECTED_VERSION, found $NODE_VERSION" >&2; exit 1; }
 [[ "$NODE_ARCH" == "arm64" ]] || { echo "Expected arm64 Node runtime, found $NODE_ARCH" >&2; exit 1; }
 

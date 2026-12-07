@@ -301,7 +301,7 @@ final class OpenMindmapLauncher: NSObject,
         let ucc = WKUserContentController()
         var meta: [String: Any] = [
             "platform": "macos",
-            "appVersion": "0.2.5",
+            "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown",
             "transferMode": transferActive,
             "transferRole": transferRole,
             "logPath": logger.fileURL.path,

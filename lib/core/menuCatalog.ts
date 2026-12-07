@@ -1,3 +1,4 @@
+import { version as appVersion } from '../../package.json'
 import { effectiveSaveStatus, hasCrosslinkDraft, hasUnsaved, useApp, type AppState, type SaveStatus } from '../store'
 import { getTopic, descendantsOf } from './tree'
 import { BranchClipboard, branchRoots, copyBranches, copyBranch, pasteBranch } from './clipboard'
@@ -396,7 +397,7 @@ export function buildCatalogItems(st: AppState = useApp.getState(), trash = read
         const s = cur()
         const log = {
           app: 'OpenMindmap',
-          version: '3.5.0',
+          version: appVersion,
           time: new Date().toISOString(),
           saveStatus: s.saveStatus,
           projects: s.registry.length,

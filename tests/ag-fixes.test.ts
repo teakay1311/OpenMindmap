@@ -2,7 +2,7 @@ import { describe, test, expect, beforeEach } from 'bun:test'
 import { DOMParser as TestDOMParser } from '@xmldom/xmldom'
 import { useApp as app } from '../lib/store'
 import { newProjectDoc, newTopic, parseProjectJSON } from '../lib/core/types'
-import { defaultSettings, STORAGE_KEYS as K, simpleHash, pushTrash } from '../lib/storage/projects'
+import { defaultSettings, STORAGE_KEYS as K, simpleHash, pushTrash, generationAuxiliaryKey } from '../lib/storage/projects'
 import { buildImportPreview, parseOPML } from '../lib/io/importers'
 import { inspectNativeImportId } from '../lib/storage/persistence'
 import { applyCommand, cmdBuilders } from '../lib/core/commands'
@@ -1896,4 +1896,173 @@ test('JR3 a formatted saved document reconciles without rewriting or becoming di
   expect(app.getState().doc).toEqual(source)
   expect(hasUnsaved(app.getState())).toBe(false)
   expect(app.getState().past).toHaveLength(0)
+})
+
+// AG12: timestamp boundaries, legacy copies and shared URL geometry.
+for (const field of ['created_at', 'updated_at'] as const) test.each(['', '   ', 'not-a-date', '2026-02-30T10:00:00Z', null, 123])(`AG12 rejects explicit invalid ${field}: %s without writes`, value => {
+  const doc = newProjectDoc('Invalid timestamp')
+  const before = [...memory]
+  expect(() => parseProjectJSON(JSON.stringify({ ...doc, [field]: value }))).toThrow()
+  expect([...memory]).toEqual(before)
+})
+
+test('AG12 preserves valid offset dates and missing-date V3 provenance', () => {
+  const doc = newProjectDoc('Dates')
+  doc.created_at = '2024-02-29T01:02:03+07:00'
+  expect(parseProjectJSON(JSON.stringify(doc)).doc.created_at).toBe(doc.created_at)
+  const { updated_at: _updated, ...missing } = doc
+  for (const revision of [0, 1]) {
+    const result = parseProjectJSON(JSON.stringify({ ...missing, document_revision: revision }))
+    expect(result.synthesizedUpdatedAt).toBe(true)
+    expect(result.normalizedV3RevisionZero).toBe(revision === 0 ? true : undefined)
+    expect(result.doc.document_revision).toBe(1)
+  }
+})
+
+test('AG12 direct native commit rejects invalid dates before any write', async () => {
+  const { commitNativeOpen } = await import('../lib/storage/persistence')
+  const doc = newProjectDoc('Invalid direct open'); doc.updated_at = ''
+  const before = [...memory]
+  expect((await commitNativeOpen(doc)).kind).toBe('error')
+  expect([...memory]).toEqual(before)
+})
+
+test('AG12 OLD-M repairs metadata under open without rewriting main or history', async () => {
+  const source = await seed(), raw = memory.get(K.project(source.project_id))!
+  const rows = JSON.parse(memory.get(K.registry)!)
+  rows[0].updatedAt = ''; rows[0].storageEpoch = 'old-m-epoch'; rows[0].ignoreLegacyAuxiliary = true
+  memory.set(K.registry, JSON.stringify(rows)); app.setState({ doc: null, saveStatus: 'none' })
+  expect(await app.getState().openProject(source.project_id)).toBe(true)
+  const meta = JSON.parse(memory.get(K.registry)!)[0]
+  expect(meta.updatedAt).toBe(source.updated_at); expect(meta.storageEpoch).toBe('old-m-epoch')
+  expect(meta.ignoreLegacyAuxiliary).toBe(true); expect(memory.get(K.project(source.project_id))).toBe(raw)
+  expect(app.getState().past).toHaveLength(0)
+})
+
+async function legacyDateFixture() {
+  const source = await linkedNotesFixture()
+  source.created_at = ''; source.updated_at = 'bad-date'
+  source.topics[1].image!.width_fraction = .5
+  source.drawings.push({ id: 'legacy-drawing', kind: 'pen', points: [{ x: 1, y: 2 }, { x: 9, y: 8 }], color: '#123456', opacity: .5, width_world: 2, layer_order: 0 })
+  const raw = JSON.stringify(source)
+  memory.set(K.project(source.project_id), raw)
+  const rows = JSON.parse(memory.get(K.registry)!)
+  rows[0].createdAt = ''; rows[0].updatedAt = 'bad-date'; rows[0].storageEpoch = 'old-p-epoch'
+  memory.set(K.registry, JSON.stringify(rows))
+  app.setState({ doc: null, persistedRaw: null, registry: rows, saveStatus: 'none' })
+  expect(await app.getState().openProject(source.project_id)).toBe(true)
+  return { source: app.getState().doc!, raw }
+}
+
+test.each(['duplicate', 'saveas'] as const)('AG12 OLD-P %s normalizes copy dates only and retries the same candidate', async route => {
+  const { setSystemTime } = await import('bun:test')
+  const { source, raw } = await legacyDateFixture()
+  const run = () => route === 'duplicate' ? app.getState().duplicateProject(source.project_id) : app.getState().resolveConflictSaveAs()
+  failKey = K.registry
+  try {
+    setSystemTime(new Date('2027-01-01T00:00:00Z'))
+    expect(await run()).toBe(false)
+    const destination = [...memory.keys()].find(k => k.startsWith('omm.project.') && k !== K.project(source.project_id))!
+    expect(destination).toBeDefined()
+    const attempted = memory.get(destination)!, copy = JSON.parse(attempted)
+    expect(Number.isFinite(Date.parse(copy.created_at))).toBe(true)
+    expect(Number.isFinite(Date.parse(copy.updated_at))).toBe(true)
+    expect(copy.topics).toEqual(source.topics); expect(copy.crosslinks).toEqual(source.crosslinks)
+    expect(copy.assets).toEqual(source.assets); expect(copy.drawings).toEqual(source.drawings)
+    failKey = ''; setSystemTime(new Date('2027-02-01T00:00:00Z'))
+    expect(await run()).toBe(true)
+    expect(memory.get(destination)).toBe(attempted)
+    expect(memory.get(K.project(source.project_id))).toBe(raw)
+    expect([...memory.keys()].filter(k => k.startsWith('omm.project.'))).toHaveLength(2)
+  } finally { failKey = ''; setSystemTime() }
+})
+
+test.each(['raw', 'epoch', 'created-identity'] as const)('AG12 OLD-U rejects changed %s while legacy copy waits for lock', async changed => {
+  const { source } = await legacyDateFixture()
+  let release!: () => void
+  lockTail = new Promise<void>(resolve => { release = resolve })
+  const pending = app.getState().duplicateProject(source.project_id)
+  if (changed === 'raw') memory.set(K.project(source.project_id), JSON.stringify({ ...source, name: 'Another writer' }))
+  else {
+    const rows = JSON.parse(memory.get(K.registry)!)
+    if (changed === 'epoch') rows[0].storageEpoch = 'different-epoch'
+    else rows[0].createdAt = '2026-01-01T00:00:00Z'
+    memory.set(K.registry, JSON.stringify(rows))
+  }
+  const before = [...memory]
+  release()
+  expect(await pending).toBe(false)
+  expect([...memory]).toEqual(before)
+})
+
+test('AG12 invalid topic URL reserves no badge geometry and preserves the document', async () => {
+  const doc = await seed()
+  const node = doc.topics[1]; node.url = 'javascript:alert(1)'
+  const raw = JSON.stringify(doc), invalid = buildScene(doc).byId.get(node.id)!
+  expect(invalid.hasUrl).toBe(false); expect(invalid.urlPos).toBeUndefined()
+  node.url = null
+  const absent = buildScene(doc).byId.get(node.id)!
+  expect(invalid.box).toEqual(absent.box)
+  node.url = 'javascript:alert(1)'; expect(JSON.stringify(doc)).toBe(raw)
+})
+
+test.each(['payload', 'metadata', 'metadata-reply-lost'] as const)('AG12 OLD-P Recovery copy retries %s, retains backup and linked source', async stage => {
+  const { source, raw } = await legacyDateFixture()
+  const backupKey = generationAuxiliaryKey('backup', source.project_id, 'old-p-epoch')
+  const newer = { ...source, document_revision: source.document_revision + 1 }
+  const backup = JSON.stringify([{ rev: newer.document_revision, json: JSON.stringify(newer) }]); memory.set(backupKey, backup)
+  const candidate = collectRecoveryCandidates().find(c => c.kind === 'backup')!
+  expect(candidate).toBeDefined(); app.setState({ recovery: { open: true, candidates: [candidate] } })
+  const write = localStorage.setItem
+  let attempted = '', destination = ''
+  localStorage.setItem = (key, value) => {
+    if (key.startsWith('omm.project.') && key !== K.project(source.project_id)) {
+      attempted = value; destination = key
+      if (stage === 'payload') throw new Error('TEST_PAYLOAD')
+    }
+    if (key === K.registry && stage !== 'payload') {
+      if (stage === 'metadata-reply-lost') write(key, value)
+      throw new Error('TEST_METADATA')
+    }
+    write(key, value)
+  }
+  try { expect(await app.getState().applyRecovery(0, true)).toBe(false) }
+  finally { localStorage.setItem = write }
+  expect(attempted).not.toBe(''); expect(memory.get(backupKey)).toBe(backup)
+  expect(await app.getState().applyRecovery(0, true)).toBe(true)
+  const copy = app.getState().doc!
+  expect(memory.get(destination)).toBe(attempted)
+  expect(parseProjectJSON(attempted).doc.created_at).toBe(copy.created_at)
+  expect(copy.topics).toEqual(source.topics); expect(copy.crosslinks).toEqual(source.crosslinks)
+  expect(copy.assets).toEqual(source.assets); expect(copy.drawings).toEqual(source.drawings)
+  expect(memory.get(K.project(source.project_id))).toBe(raw); expect(memory.get(backupKey)).toBe(backup)
+})
+
+test.each(['unavailable', 'protected', 'free'] as const)('AG12 legacy copy native protection %s is checked under lock', async mode => {
+  const { source } = await legacyDateFixture()
+  const journalKey = K.journal(source.project_id); memory.set(journalKey, 'retained journal bytes')
+  const win = window as unknown as Record<string, any>, previous = win.webkit
+  win.webkit = { messageHandlers: { ommTransfer: { postMessage: (msg: { reqId: string }) => {
+    win.__ommResolveNativeTransfer({ reqId: msg.reqId, result: mode === 'unavailable' ? { ok: false } : { ok: true, legacyKeys: mode === 'protected' ? [journalKey] : [] } })
+  } } } }
+  const before = [...memory]
+  try { expect(await app.getState().duplicateProject(source.project_id)).toBe(mode === 'free') }
+  finally { win.webkit = previous }
+  if (mode !== 'free') expect([...memory]).toEqual(before)
+  expect(memory.get(journalKey)).toBe('retained journal bytes')
+})
+
+test('AG12 OLD-P preserves a valid timestamp and blocks stale active identity', async () => {
+  const { source, raw } = await legacyDateFixture()
+  source.updated_at = '2025-01-01T00:00:00+07:00'
+  const changed = JSON.stringify(source); memory.set(K.project(source.project_id), changed)
+  app.setState({ doc: source, persistedRaw: changed })
+  expect(await app.getState().duplicateProject(source.project_id)).toBe(true)
+  const copy = [...memory].filter(([key]) => key.startsWith('omm.project.') && key !== K.project(source.project_id)).map(([, value]) => JSON.parse(value))[0]
+  expect(copy.updated_at).toBe(source.updated_at); expect(memory.get(K.project(source.project_id))).toBe(changed)
+  const rows = JSON.parse(memory.get(K.registry)!); rows.find((row: { id: string }) => row.id === source.project_id).createdAt = '2026-01-01T00:00:00Z'
+  memory.set(K.registry, JSON.stringify(rows)); memory.set(K.project(source.project_id), raw)
+  const before = [...memory]
+  expect(await app.getState().duplicateProject(source.project_id)).toBe(false)
+  expect([...memory]).toEqual(before)
 })

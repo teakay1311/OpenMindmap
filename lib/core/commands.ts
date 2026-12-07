@@ -487,8 +487,6 @@ export const cmdBuilders = {
     if (!t || !t.parent_id || t.id === doc.central_topic_id) return null
     const p = makeChildTopic(doc, t.parent_id, 'Chủ đề mới')
     p.order = t.order
-    const tNew: Topic = { ...t, parent_id: p.id, order: 0 }
-    const kids = childrenOf(doc, t.id)
     return {
       type: 'composite',
       commands: [

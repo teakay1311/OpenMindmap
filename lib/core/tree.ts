@@ -183,20 +183,6 @@ export function walkTree(doc: ProjectDocV3, rootId: string, visit: (t: Topic, de
   visit(root, 0, 0)
   walk(rootId, 1)
 }
-/** topic-path zero-based theo duyệt toàn file (14.6.1.1): root đầu tiên là "0" */
-export function topicPathOf(doc: ProjectDocV3, id: string): string {
-  const roots = rootsOf(doc)
-  const rootIdx = roots.findIndex((r) => r.id === rootOf(doc, id).id)
-  const path: number[] = []
-  let cur = getTopic(doc, id)!
-  const byId = topicMap(doc)
-  while (cur.parent_id && cur.parent_id !== rootOf(doc, id).id) {
-    const sibs = childrenOf(doc, cur.parent_id)
-    path.unshift(sibs.findIndex((s) => s.id === cur.id))
-    cur = byId.get(cur.parent_id)!
-  }
-  return [rootIdx, ...path].join('.')
-}
 /** Gán màu nhánh cấp-1 theo seed ổn định (16.4 branch assignment) */
 export function branchAccentFor(doc: ProjectDocV3, themeId: string, topicId: string, idx?: TreeIndex): string {
   const theme = getTheme(doc.theme_id)

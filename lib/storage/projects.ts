@@ -6,7 +6,7 @@
  * Lưu trữ: localStorage (bản web của "app-data"); multi-tab qua
  * storage event = external conflict.
  * ============================================================ */
-import { assertProjectReferences, assertUniqueTopicIds, topicDepths, LAYOUT_DEFAULTS, ProjectDocV3, uuid } from '../core/types'
+import { assertProjectReferences, assertUniqueTopicIds, topicDepths, LAYOUT_DEFAULTS, ProjectDocV3, uuid, validProjectTimestamp } from '../core/types'
 import { sha256HexSync } from './sha256'
 
 const K = {
@@ -88,7 +88,8 @@ function registryId(row: unknown): string | undefined {
 }
 function validRegistryRow(row: unknown): row is ProjectMeta {
   return isRecord(row) && !!registryId(row)
-    && ['name', 'createdAt', 'updatedAt', 'lastOpened'].every(key => typeof row[key] === 'string' && row[key].length > 0)
+    && typeof row.name === 'string' && row.name.length > 0
+    && ['createdAt', 'updatedAt', 'lastOpened'].every(key => validProjectTimestamp(row[key]))
     && (row.storageEpoch === undefined || typeof row.storageEpoch === 'string' && !!row.storageEpoch.trim())
     && ['revision', 'nodeCount'].every(key => typeof row[key] === 'number' && Number.isSafeInteger(row[key]) && row[key] >= 0)
     && (row.recentHidden === undefined || typeof row.recentHidden === 'boolean')
@@ -107,7 +108,7 @@ function repairRegistryRow(row: unknown, doc: ProjectDocV3 | null | undefined): 
     || (row.storageEpoch !== undefined && (typeof row.storageEpoch !== 'string' || !row.storageEpoch.trim()))) return undefined
   return { id, name: doc.name, createdAt: doc.created_at, updatedAt: doc.updated_at,
     revision: doc.document_revision, nodeCount: doc.topics.length,
-    lastOpened: typeof row.lastOpened === 'string' && row.lastOpened ? row.lastOpened : doc.updated_at,
+    lastOpened: validProjectTimestamp(row.lastOpened) ? row.lastOpened : doc.updated_at,
     ...(row.recentHidden === true ? { recentHidden: true } : {}),
     ...(typeof row.storageEpoch === 'string' ? { storageEpoch: row.storageEpoch } : {}),
     ...(row.ignoreLegacyAuxiliary === true ? { ignoreLegacyAuxiliary: true } : {}) }

@@ -1,5 +1,5 @@
 import { sha256HexSync } from './sha256'
-import { uuid, ProjectDocV3, assertDepthChange, assertUniqueTopicIds, topicDepths } from '../core/types'
+import { uuid, ProjectDocV3, assertDepthChange, assertUniqueTopicIds, topicDepths, assertProjectTimestamps } from '../core/types'
 import { loadRegistry, metaFromDoc, upsertMeta, saveProjectAtomic, loadSettings, saveSettings, pushBackup, readStoredProject, trashList, isTrashRestorePending, STORAGE_KEYS, assertRegistryTarget, rawRegistryEntry, sameCanonicalProject, retireVerifiedRestore } from './projects'
 
 export { sameCanonicalProject } from './projects'
@@ -144,6 +144,7 @@ export async function commitNativeOpen(
   let proof = options.proof
   let stage = 'lấy khóa ghi'
   try {
+    assertProjectTimestamps(doc)
     return await withStorageWrite(async () => {
       if (options.beforeOpen) await options.beforeOpen()
       const pendingMeta = loadRegistry().find(meta => meta.id === doc.project_id && meta.pendingNativeOpen)

@@ -173,7 +173,7 @@ function resolveStyleInner(doc: ProjectDocV3, topic: Topic, idx?: TreeIndex): Re
     minHeight: isCentral ? 56 : 32,
     cornerRadius: isCentral ? 14 : 10,
     fill: isCentral ? theme.centralFill : theme.normalFill,
-    stroke: isCentral ? (theme.id === 'monochrome' ? theme.edge : theme.edge) : theme.border,
+    stroke: isCentral ? theme.edge : theme.border,
     strokeWidth: isCentral ? 0 : 1.5,
     dash: 'solid',
     shadow: 'none',
