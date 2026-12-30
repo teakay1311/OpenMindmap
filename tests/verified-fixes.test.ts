@@ -354,22 +354,54 @@ test('QA15 recovery compares the whole source and preserves a same-revision conc
   expect(memory.get(K.project(source.project_id))).toBe(concurrent)
 })
 
-test('QA16 branch paste remaps internal crosslinks and restores them through undo and redo', () => {
-  const source = app.getState().doc!
-  source.topics.push(newTopic({ id: 'grandchild', parent_id: 'child', text: 'Grandchild' }))
-  source.crosslinks = [{ id: 'inner', source: 'child', target: 'grandchild' }, { id: 'outer', source: 'child', target: source.central_topic_id }]
-  const clip = copyBranch(source, 'child')!
-  const command = pasteBranch(source, clip, source.central_topic_id)
-  expect(app.getState().dispatch(command, 'Paste')).toBe(true)
-  const pasted = app.getState().doc!
-  const link = pasted.crosslinks.find(c => c.id !== 'inner' && c.id !== 'outer')!
-  expect(link.source).not.toBe('child')
-  expect(pasted.topics.find(t => t.id === link.target)?.parent_id).toBe(link.source)
-  expect(pasted.crosslinks).toHaveLength(3)
+test('QA16 branch paste preserves its linked graph through Undo Redo save and reload', async () => {
+  const source = newProjectDoc('Source graph')
+  const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+  const otherPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6qEAAAAASUVORK5CYII='
+  source.assets = [{ id: 'shared', mime: 'image/png', width: 1, height: 1, hash: 'source', data_url: png }]
+  const image = { asset_id: 'shared', fit: 'contain' as const, placement: 'below' as const, width_fraction: 1 }
+  source.topics.push(newTopic({ id: 'r', parent_id: source.central_topic_id, text: 'R', notes: 'Ghi chú\n\nTiếng Việt', image, manual_position: { x: 10, y: 20 } }), newTopic({ id: 'c', parent_id: 'r', text: 'C', image: { ...image }, manual_position: { x: 50, y: 60 } }))
+  source.crosslinks = [{ id: 'inner', source: 'r', target: 'c', waypoints: [{ x: 30, y: 40 }] }, { id: 'outer', source: 'c', target: source.central_topic_id }]
+  const sourceRaw = JSON.stringify(source), clip = copyBranch(source, 'r')!, clipRaw = JSON.stringify(clip)
+  const target = app.getState().doc!; target.layout.kind = 'freeform'
+  target.assets = [{ ...source.assets[0], hash: 'destination', data_url: otherPng }]
+  target.crosslinks = [{ id: 'existing', source: target.central_topic_id, target: 'child' }]
+  target.drawings = [{ id: 'existing-pen', kind: 'pen', points: [{ x: 1, y: 2 }, { x: 9, y: 8 }], color: '#123456', opacity: 1, width_world: 2, layer_order: 0 }]
+  const raw = JSON.stringify(target), meta = metaFromDoc(target), revision = target.document_revision
+  memory.set(K.project(target.project_id), raw); memory.set(K.registry, JSON.stringify([meta]))
+  app.setState({ persistedRaw: raw, savedHash: simpleHash(raw), registry: [meta] })
+  expect(app.getState().dispatch(pasteBranch(target, clip, target.central_topic_id, { x: 110, y: 220 }), 'Paste')).toBe(true)
+  const pasted = structuredClone(app.getState().doc!), r = pasted.topics.find(t => t.text === 'R')!, c = pasted.topics.find(t => t.text === 'C')!
+  expect(pasted.topics).toHaveLength(target.topics.length + 2)
+  expect(r.parent_id).toBe(target.central_topic_id); expect(c.parent_id).toBe(r.id)
+  expect(r.order).toBe(1); expect(c.order).toBe(0)
+  expect(r.manual_position).toEqual({ x: 110, y: 220 }); expect(c.manual_position).toEqual({ x: 150, y: 260 })
+  expect(r.notes).toBe(source.topics[1].notes)
+  const addedLink = pasted.crosslinks.find(link => link.id !== 'existing')!
+  expect(pasted.crosslinks).toHaveLength(2); expect(addedLink.source).toBe(r.id); expect(addedLink.target).toBe(c.id)
+  expect(addedLink.waypoints).toEqual([{ x: 130, y: 240 }])
+  expect(r.image!.asset_id).toBe(c.image!.asset_id); expect(r.image!.asset_id).not.toBe('shared')
+  expect(pasted.assets).toHaveLength(2); expect(pasted.assets.find(a => a.id === 'shared')!.data_url).toBe(otherPng)
+  expect(pasted.assets.find(a => a.id === r.image!.asset_id)!.data_url).toBe(png)
+  expect(pasted.drawings).toEqual(target.drawings); expect(pasted.crosslinks[0]).toEqual(target.crosslinks[0])
+  expect(app.getState().past).toHaveLength(1); expect(pasted.document_revision).toBe(revision + 1)
+  const oldIds = new Set([...source.topics, ...target.topics].map(t => t.id))
+  expect(oldIds.has(r.id) || oldIds.has(c.id)).toBe(false)
   app.getState().undo()
-  expect(app.getState().doc!.crosslinks).toEqual(source.crosslinks)
+  const undone = app.getState().doc!
+  expect({ ...undone, document_revision: revision, updated_at: target.updated_at }).toEqual(JSON.parse(raw))
+  expect(undone.document_revision).toBe(revision + 2)
   app.getState().redo()
-  expect(app.getState().doc!.crosslinks).toEqual(pasted.crosslinks)
+  const redone = structuredClone(app.getState().doc!)
+  expect({ ...redone, document_revision: pasted.document_revision, updated_at: pasted.updated_at }).toEqual(pasted)
+  expect(redone.document_revision).toBe(revision + 3)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(JSON.parse(memory.get(K.project(target.project_id))!)).toEqual(redone)
+  app.getState()._unwatch?.(); app.setState({ doc: null, saveStatus: 'none', past: [], future: [] })
+  expect(await app.getState().openProject(target.project_id)).toBe(true)
+  expect(app.getState().doc).toEqual(redone)
+  expect(app.getState().past).toHaveLength(0); expect(app.getState().future).toHaveLength(0)
+  expect(JSON.stringify(source)).toBe(sourceRaw); expect(JSON.stringify(clip)).toBe(clipRaw)
 })
 
 test('QA15 a verified recovery with pending registry write retries exactly once', async () => {

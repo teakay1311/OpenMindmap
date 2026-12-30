@@ -6,6 +6,7 @@ import { buildScene, sceneToSVG, assertImportGeometry, computeBounds } from '../
 import { arrowShapePath } from '../lib/scene/scene'
 import { spawnSync } from 'node:child_process'
 import { copyBranches, pasteBranch } from '../lib/core/clipboard'
+import { applyCommand } from '../lib/core/commands'
 
 // The browser supplies these metrics in production; deterministic canvas for node tests.
 Object.defineProperty(globalThis, 'document', { configurable: true, value: {
@@ -41,7 +42,6 @@ describe('P2 level_gap geometry', () => {
     expect(JSON.stringify(d)).toBe(raw)
   })
 
-
   test('P2 review floating placement terminates when a finite increment cannot advance', () => {
     const script = `import {newProjectDoc,newTopic,defaultLayout} from './lib/core/types';import {computeLayout} from './lib/layout/engine';
       const d=newProjectDoc('finite nonprogress');d.layout={...defaultLayout('concept'),level_gap:1e308,start_angle_deg:0};
@@ -58,6 +58,41 @@ describe('P2 level_gap geometry', () => {
     for (let i=1;i<3;i++) d.topics.push(newTopic({id:`child${i}`,parent_id:`k${i}`,text:'child'}),newTopic({id:`grand${i}`,parent_id:`child${i}`,text:'child'}))
     expect(() => buildScene(d,{includeCollapsed:true,strictGeometry:true})).not.toThrow()
     expect(() => assertImportGeometry(d)).toThrow(/hình học/)
+  })
+  test('F02 positioned single root skips an unused overflowing delta', () => {
+    for (const withChild of [false, true]) {
+      const src = newProjectDoc('F02 source')
+      src.topics.push(newTopic({ id: 'r', parent_id: src.central_topic_id, text: 'R', manual_position: { x: -1e308, y: 0 } }))
+      if (withChild) src.topics.push(newTopic({ id: 'c', parent_id: 'r', text: 'C' }))
+      const clip = copyBranches(src, ['r'])!, before = JSON.stringify(clip), sourceRaw = JSON.stringify(src)
+      const dst = newProjectDoc('F02 target'); dst.layout.kind = 'freeform'
+      const command = pasteBranch(dst, clip, dst.central_topic_id, { x: 1e308, y: 0 })
+      expect(applyCommand(dst, command).ok).toBe(true)
+      const root = dst.topics.find(t => t.text === 'R')!
+      expect(root.manual_position).toEqual({ x: 1e308, y: 0 })
+      if (withChild) expect(dst.topics.find(t => t.text === 'C')!.manual_position).toBeNull()
+      expect(JSON.stringify(clip)).toBe(before); expect(JSON.stringify(src)).toBe(sourceRaw)
+    }
+  })
+  test('F02 automatic waypoint copy does not force an unused delta', () => {
+    const src = newProjectDoc('F02 auto source')
+    src.topics.push(newTopic({ id: 'r', parent_id: src.central_topic_id, text: 'R', manual_position: { x: -1e308, y: 0 } }), newTopic({ id: 'c', parent_id: 'r', text: 'C' }))
+    src.crosslinks = [{ id: 'inner', source: 'r', target: 'c', waypoints: [{ x: 20, y: 30 }] }]
+    const clip = copyBranches(src, ['r'])!, dst = newProjectDoc('F02 auto target')
+    expect(applyCommand(dst, pasteBranch(dst, clip, dst.central_topic_id, { x: 1e308, y: 0 })).ok).toBe(true)
+    expect(dst.crosslinks[0].waypoints).toEqual([{ x: 20, y: 30 }])
+    expect(dst.crosslinks[0].waypoints).not.toBe(clip.crosslinks![0].waypoints)
+  })
+  test('F02 single-root consumers still reject a required overflowing delta atomically', () => {
+    for (const consumer of ['node', 'waypoint'] as const) {
+      const src = newProjectDoc('F02 invalid translation')
+      src.topics.push(newTopic({ id: 'r', parent_id: src.central_topic_id, text: 'R', manual_position: { x: -1e308, y: 0 } }), newTopic({ id: 'c', parent_id: 'r', text: 'C', manual_position: consumer === 'node' ? { x: 0, y: 10 } : null }))
+      if (consumer === 'waypoint') src.crosslinks = [{ id: 'inner', source: 'r', target: 'c', waypoints: [{ x: 20, y: 30 }] }]
+      const clip = copyBranches(src, ['r'])!, dst = newProjectDoc('F02 invalid target'); dst.layout.kind = 'freeform'
+      const before = JSON.stringify(dst)
+      expect(() => pasteBranch(dst, clip, dst.central_topic_id, { x: 1e308, y: 0 })).toThrow(/hình học/)
+      expect(JSON.stringify(dst)).toBe(before)
+    }
   })
   test('P2 review clipboard refuses nonfinite deltas before producing a command', () => {
     const src = gapChain('logic',1.4e308);src.layout.direction='left';src.topics=src.topics.slice(0,3)

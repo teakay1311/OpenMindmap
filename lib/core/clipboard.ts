@@ -98,10 +98,17 @@ export function pasteBranch(doc: ProjectDocV3, clip: BranchClipboard, parentId: 
   const positions = new Map(roots.map(id => [id, multiple ? clip.rootPositions?.[id] ?? clip.topics.find(t => t.id === id)!.manual_position : clip.topics.find(t => t.id === id)!.manual_position]))
   if (multiple && isManualLayout(doc.layout.kind) && [...positions.values()].some(p => !p || !finite(p))) throw new Error('Clipboard thiếu tọa độ nhánh. Hãy sao chép lại.')
   const anchor = positions.get(roots[0])
-  const delta = position && anchor
-    ? { x: position.x - anchor.x, y: position.y - anchor.y }
-    : { x: 32, y: 32 }
-  assertFiniteNumbers('độ dịch nhánh dán', delta.x, delta.y)
+  let delta: Point | undefined
+  const getDelta = (): Point => {
+    if (!delta) {
+      const next = position && anchor
+        ? { x: position.x - anchor.x, y: position.y - anchor.y }
+        : { x: 32, y: 32 }
+      assertFiniteNumbers('độ dịch nhánh dán', next.x, next.y)
+      delta = next
+    }
+    return delta
+  }
   const idMap = new Map(clip.topics.map(t => [t.id, uuid()]))
   const assetMap = new Map<string, string>()
   const assets: Asset[] = []
@@ -118,7 +125,7 @@ export function pasteBranch(doc: ProjectDocV3, clip: BranchClipboard, parentId: 
     const id = idMap.get(t.id)!
     const origin = root && multiple && isManualLayout(doc.layout.kind) ? positions.get(t.id)! : t.manual_position
     if (origin && !finite(origin)) throw new Error('Clipboard có tọa độ node không hợp lệ')
-    const manual_position = !multiple && root && position ? { ...position } : origin ? { x: origin.x + delta.x, y: origin.y + delta.y } : null
+    const manual_position = !multiple && root && position ? { ...position } : origin ? { x: origin.x + getDelta().x, y: origin.y + getDelta().y } : null
     if (manual_position) assertFiniteNumbers('tọa độ nhánh dán', manual_position.x, manual_position.y)
     return { ...structuredClone(t), id, parent_id: root ? parentId : idMap.get(t.parent_id!)!,
       role: 'normal' as const,
@@ -131,7 +138,7 @@ export function pasteBranch(doc: ProjectDocV3, clip: BranchClipboard, parentId: 
   const crosslinks = (clip.crosslinks ?? []).map(c => {
     if (c.waypoints?.some(p => !finite(p))) throw new Error('Clipboard có điểm uốn không hợp lệ')
     const waypoints = !c.waypoints?.length ? c.waypoints : isManualLayout(doc.layout.kind)
-      ? c.waypoints.map(p => ({ x: p.x + delta.x, y: p.y + delta.y }))
+      ? c.waypoints.map(p => ({ x: p.x + getDelta().x, y: p.y + getDelta().y }))
       : structuredClone(c.waypoints)
     waypoints?.forEach(p => assertFiniteNumbers('điểm uốn nhánh dán', p.x, p.y))
     return {
