@@ -354,7 +354,26 @@ test('QA15 recovery compares the whole source and preserves a same-revision conc
   expect(memory.get(K.project(source.project_id))).toBe(concurrent)
 })
 
-test('QA16 branch paste preserves its linked graph through Undo Redo save and reload', async () => {
+test('QA16 branch paste remaps internal crosslinks and restores them through undo and redo', () => {
+  const source = app.getState().doc!
+  source.topics.push(newTopic({ id: 'grandchild', parent_id: 'child', text: 'Grandchild' }))
+  source.crosslinks = [{ id: 'inner', source: 'child', target: 'grandchild' }, { id: 'outer', source: 'child', target: source.central_topic_id }]
+  const clip = copyBranch(source, 'child')!
+  const command = pasteBranch(source, clip, source.central_topic_id)
+  expect(app.getState().dispatch(command, 'Paste')).toBe(true)
+  const pasted = app.getState().doc!
+  const link = pasted.crosslinks.find(c => c.id !== 'inner' && c.id !== 'outer')!
+  expect(link.source).not.toBe('child')
+  expect(pasted.topics.find(t => t.id === link.target)?.parent_id).toBe(link.source)
+  expect(pasted.crosslinks).toHaveLength(3)
+  app.getState().undo()
+  expect(app.getState().doc!.crosslinks).toEqual(source.crosslinks)
+  app.getState().redo()
+  expect(app.getState().doc!.crosslinks).toEqual(pasted.crosslinks)
+})
+
+
+test('F02 linked graph preserves IDs and data through Undo Redo save and reload', async () => {
   const source = newProjectDoc('Source graph')
   const png = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
   const otherPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j6qEAAAAASUVORK5CYII='
@@ -379,6 +398,7 @@ test('QA16 branch paste preserves its linked graph through Undo Redo save and re
   expect(r.notes).toBe(source.topics[1].notes)
   const addedLink = pasted.crosslinks.find(link => link.id !== 'existing')!
   expect(pasted.crosslinks).toHaveLength(2); expect(addedLink.source).toBe(r.id); expect(addedLink.target).toBe(c.id)
+  expect(new Set([...source.crosslinks, ...target.crosslinks].map(link => link.id)).has(addedLink.id)).toBe(false)
   expect(addedLink.waypoints).toEqual([{ x: 130, y: 240 }])
   expect(r.image!.asset_id).toBe(c.image!.asset_id); expect(r.image!.asset_id).not.toBe('shared')
   expect(pasted.assets).toHaveLength(2); expect(pasted.assets.find(a => a.id === 'shared')!.data_url).toBe(otherPng)
