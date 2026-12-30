@@ -545,7 +545,7 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
                 { value: 'svg', label: 'SVG (vector)' },
                 { value: 'pdf', label: 'PDF' },
                 { value: 'json', label: 'JSON native (.mindmap.json)' },
-                { value: 'md', label: 'Markdown (MindMap-MD-1)' },
+                { value: 'md', label: 'Markdown (MindMap-MD-2)' },
                 { value: 'opml', label: 'OPML' },
                 { value: 'txt', label: 'TXT (thụt Tab)' },
               ]}

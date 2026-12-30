@@ -6,7 +6,7 @@
  * Không dùng screenshot viewport (LOCK-08/14.7).
  * ============================================================ */
 import jsPDF from 'jspdf'
-import { TXT_HEADER } from './outlineProfiles'
+import { TXT_HEADER, MD_HEADER, encodeMDTitle } from './outlineProfiles'
 import { ProjectDocV3, Topic, DrawingObject, LIMITS, validTopicUrl } from '../core/types'
 import { childrenOf, getTopic, rootsOf, descendantsOf } from '../core/tree'
 import { buildScene, sceneToSVG, SceneOpts, Scene, CROSSLINK_LABEL_FONT } from '../scene/scene'
@@ -142,8 +142,8 @@ export function exportJSON(doc: ProjectDocV3, opts: ExportOptions): string {
 /* ---------------- Markdown — MindMap-MD-1 ---------------- */
 export function exportMarkdown(doc: ProjectDocV3, opts: ExportOptions): string {
   const visibleOnly = opts.visibility === 'visibleOnly'
-  const esc = (s: string) => s.replace(/\n/g, ' ')
-  const lines2: string[] = []
+  const esc = encodeMDTitle
+  const lines2: string[] = [MD_HEADER]
   const emitNote = (note: string, path: string, indent: string) => {
     const encoded = /\r|<!--\s*mindmap-note:(?:start|end)\b/.test(note)
     lines2.push(`${indent}<!-- mindmap-note:start topic-path="${path}"${encoded ? ' encoding="json"' : ''} -->`)
@@ -155,7 +155,9 @@ export function exportMarkdown(doc: ProjectDocV3, opts: ExportOptions): string {
   const scopeRoot = exportScopeRoot(doc, opts)
   const scopeRoots = scopeRoot ? [scopeRoot] : roots
   scopeRoots.forEach((root, ri) => {
-    lines2.push(`# ${esc(root.text)}`, '')
+    lines2.push(`# ${esc(root.text)}`)
+    if (root.checkbox != null) lines2.push(`<!-- mindmap-checkbox topic-path="${ri}" checked="${root.checkbox}" -->`)
+    lines2.push('')
     // Ghi chú của root: exporter trước đây bỏ sót (chỉ xuất note node con) trong khi
     // OPML giữ được và importer đã hỗ trợ path root ("0", "1", ...) => mất dữ liệu
     // ngầm. Phát marker cùng cú pháp với note node con, topic-path theo chỉ số root.

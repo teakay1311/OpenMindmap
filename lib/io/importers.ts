@@ -6,7 +6,7 @@
  * ============================================================ */
 import { ProjectDocV3, parseProjectJSON, uuid, newTopic, Topic, LIMITS, validTopicUrl } from '../core/types'
 import { descendantsOf } from '../core/tree'
-import { profileLines, parseTXT2 } from './outlineProfiles'
+import { profileLines, parseTXT2, parseMD2 } from './outlineProfiles'
 
 export type ImportFormat = 'json' | 'md' | 'opml' | 'txt'
 
@@ -83,7 +83,9 @@ function jsonToOutline(doc: ProjectDocV3): OutlineNode[] {
 }
 
 /* ---------------- Markdown — MindMap-MD-1 ---------------- */
-export function parseMarkdown(text: string): { roots: OutlineNode[]; warnings: string[] } {
+export function parseMarkdown(text: string): { roots: OutlineNode[]; warnings: string[]; preserveEmptyText?: boolean } {
+  const profile = profileLines(text, 'md')
+  if (profile) return { roots: parseMD2(profile), warnings: [], preserveEmptyText: true }
   const warnings: string[] = []
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const roots: OutlineNode[] = []
@@ -339,7 +341,8 @@ export function buildImportPreview(fileName: string, content: string, spaceWidth
     if (report.remapped.length) preview.warnings.push(`Migration: ${report.remapped.slice(0, 5).join('; ')}`)
     preview.lossReport.push('Undo history cũ và viewport session không được khôi phục (theo hợp đồng định dạng).')
   } else if (format === 'md') {
-    const { roots, warnings } = parseMarkdown(content)
+    const { roots, warnings, preserveEmptyText } = parseMarkdown(content)
+    preview.preserveEmptyText = preserveEmptyText
     preview.roots = roots
     preview.warnings = warnings
     preview.lossReport.push('Mất: tọa độ, style, hình khối, nét vẽ, crosslink, ảnh, theme.')

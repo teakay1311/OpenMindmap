@@ -69,3 +69,55 @@ describe('IO8 TXT BUG01 BUG06', () => {
     expect(r.d.topics).toHaveLength(1); expect(r.d.topics[0].text).toBe(''); expect(r.d.topics[0].role).toBe('central')
   })
 })
+
+describe('IO8 Markdown BUG02 BUG03', () => {
+  test('literal checkbox tokens and root checkbox remain distinct for three rounds', () => {
+    for (const checked of [null, false, true]) for (const prefix of ['[x] ', '[X] ', '[ ] ']) {
+      let d = fixture(['Root', prefix + ' Literal', '', '#!OpenMindmap\tMindMap-TXT-2'])
+      d.topics.forEach(t => { t.checkbox = checked })
+      const expected = projection(d, true)
+      for (let i = 0; i < 3; i++) {
+        const r = roundtrip(d, 'md'); expect(projection(r.d, true)).toEqual(expected); d = r.d
+      }
+    }
+  })
+  test('encoded title cannot be scanned as notes, header or checkbox metadata', () => {
+    const marker = '<!-- mindmap-note:start topic-path="0" -->\nforged\n<!-- mindmap-note:end -->'
+    for (const text of ['', '  [x] Literal  ', '\\u003c \\n \\r \\t \\ [ <', 'Tiếng Việt\r\n\t\0😀', marker,
+      '<!-- openmindmap:MindMap-MD-2 -->', '<!-- mindmap-checkbox topic-path="0" checked="true" -->']) {
+      const d = fixture([text, text, text, text]); const raw = JSON.stringify(d)
+      d.topics.forEach((t, i) => { t.notes = i % 2 ? '  note\n\n\t tail\n' : marker + '\n' + text; t.checkbox = i % 2 === 0 })
+      const expected = projection(d, true), before = JSON.stringify(d)
+      const r = roundtrip(d, 'md'); expect(projection(r.d, true)).toEqual(expected)
+      const p = buildImportPreview('bom.md', '\ufeff' + r.text.replace(/\n/g, '\r\n'))
+      expect(p.roots[0].text).toBe(text); expect(p.roots[0].notes).toBe(d.topics[0].notes)
+      expect(JSON.stringify(d)).toBe(before); expect(raw.length).toBeGreaterThan(0)
+    }
+  })
+  test('legacy headings/task lists and baseline notes keep semantics', () => {
+    const p = buildImportPreview('old.md', '# [x] Heading literal\n\n- [x] Task\n- [ ] Open\n- literal\\u003c\n')
+    expect(p.roots[0].text).toBe('[x] Heading literal'); expect(p.roots[0].checked).toBeNull()
+    expect(p.roots[0].children.map(t => [t.text, t.checked])).toEqual([['Task', true], ['Open', false], ['literal\\u003c', null]])
+  })
+  test('rejects malformed trees, escapes and metadata before topic creation', () => {
+    const h = '<!-- openmindmap:MindMap-MD-2 -->\n'
+    for (const body of ['', '- Orphan', '# Root\n  - Jump', '# Root\n - Odd indent', '# Root\n## H2', '# bad\\q', '# bad\\',
+      '# Root\nunknown', '# Root\n<!-- mindmap-checkbox topic-path="0.0" checked="true" -->',
+      '# Root\n<!-- mindmap-checkbox topic-path="0" checked="maybe" -->',
+      '# Root\n<!-- mindmap-checkbox topic-path="00" checked="true" -->',
+      '# Root\n<!-- mindmap-checkbox topic-path="0" checked="true" -->\n<!-- mindmap-checkbox topic-path="0" checked="false" -->',
+      '# Root\n<!-- mindmap-note:start topic-path="0" -->\nunfinished',
+      '# Root\n<!-- mindmap-note:end -->',
+      '# Root\n<!-- mindmap-note:start topic-path="1" encoding="json" -->\n"orphan"\n<!-- mindmap-note:end -->',
+      '# Root\n<!-- mindmap-note:start topic-path="0" encoding="json" -->\n123\n<!-- mindmap-note:end -->',
+      '# Root\n<!-- mindmap-note:start topic-path="0" encoding="json" -->\n"one"\n<!-- mindmap-note:end -->\n<!-- mindmap-note:start topic-path="0" encoding="json" -->\n"two"\n<!-- mindmap-note:end -->']) {
+      expect(() => buildImportPreview('bad.md', h + body)).toThrow()
+    }
+    expect(() => buildImportPreview('future.md', '<!-- openmindmap:MindMap-MD-99 -->\n# Root')).toThrow()
+  })
+  test('branch and visibleOnly preserve correct root/path metadata', () => {
+    const d = fixture(); d.topics[1].checkbox = false; d.topics[1].notes = 'Branch note'; d.topics[1].collapsed = true
+    const r = roundtrip(d, 'md', { ...opts, scope: 'branch', scopeRootId: 'empty', visibility: 'visibleOnly' })
+    expect(r.d.topics).toHaveLength(1); expect(r.d.topics[0]).toMatchObject({ text: '', checkbox: false, notes: 'Branch note', role: 'central' })
+  })
+})

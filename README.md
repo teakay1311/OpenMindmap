@@ -98,6 +98,14 @@ TXT không có declaration vẫn dùng parser cũ (Tab hoặc spaces 2/4, escape
 
 TXT giữ cây/thứ tự/title, không giữ notes/checkbox/URL/ngày/icon/đánh số/ảnh/nối chéo/nét vẽ/style/layout/theme. Bản mới đọc file cũ; **0.2.6 không được cam kết đọc đầy đủ file profile mới**. Giữ file xuất mới và JSON nguồn khi quay lại bản cũ; không dùng bản cũ ghi đè để chuyển đổi.
 
+### Markdown: MindMap-MD-2
+
+Dòng đầu là `<!-- openmindmap:MindMap-MD-2 -->`. Mỗi root là H1 (`# `), node con là bullet (`- `), thêm hai spaces mỗi cấp sâu hơn. Title giữ nguyên text rỗng/whitespace/newline; escape một lượt: backslash thành `\\`, `[` thành `\[`, `<` thành `\u003c`, newline/CR/Tab thành `\n`/`\r`/`\t`. Khi đọc, chỉ giải mã đúng tập escape này một lần; escape lạ hoặc cấp cây sai báo lỗi trước nhập. Checkbox bullet thật vẫn dùng `[x] ` hoặc `[ ] `; title literal được escape nên không biến thành checkbox.
+
+Checkbox root khác null dùng dòng `<!-- mindmap-checkbox topic-path="0" checked="true" -->` (hoặc `false`). Giữ note marker hiện có; path `0`, `0.0`… theo cây thực xuất. Notes được lấy ra trước khi đọc checkbox/cây; title chỉ decode sau khi gắn metadata, nên nội dung giống marker vẫn là nội dung. Notes cần JSON encoding khi chứa CR/delimiter, giữ cách escape `<` hiện có. Duplicate/orphan/noncanonical path, note JSON không phải string hoặc delimiter thiếu/thừa đều bị từ chối. Marker checkbox chỉ được trỏ root. Node/notes/checkbox của nhánh hoặc visibleOnly dùng path của cây thực xuất.
+
+Không có declaration thì giữ cách đọc Markdown cũ, gồm headings/task list/notes; heading cũ bắt đầu `[x]` vẫn là title. MD-2 giữ cây/thứ tự/title/checkbox/notes, không giữ URL/ngày/icon/đánh số/ảnh/nối chéo/nét vẽ/style/layout/theme. Tương thích với 0.2.6 và quy tắc declaration/BOM/CRLF như TXT ở trên; file MD cũ do ứng dụng xuất bắt đầu bằng `# ` nên không trùng declaration mới.
+
 ## Giấy phép
 
 Mã nguồn OpenMindmap được cấp phép theo Apache License 2.0. Xem [LICENSE](LICENSE). Font Inter và Node.js được phân phối theo giấy phép riêng, xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Các dependency khác giữ nguyên giấy phép riêng của chúng.
