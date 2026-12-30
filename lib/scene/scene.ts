@@ -1083,7 +1083,9 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
   const bounds = computeBounds(nodes, edges, drawings, crosslinks, matrixCells)
   for (const n of nodes) {
     assertFiniteBox(n.box, 'node'); assertFiniteBox(n.textArea, 'vùng chữ'); assertFiniteBox(n.textBounds, 'biên chữ')
-    assertFiniteNumbers('node', n.r, n.strokeWidth, n.edgeWidth, ...n.textLineY, ...n.textLines.map(line => line.width))
+    assertFiniteNumbers('node', n.r, n.strokeWidth, n.edgeWidth)
+    for (const y of n.textLineY) assertFiniteNumbers('node', y)
+    for (const line of n.textLines) assertFiniteNumbers('node', line.width)
     for (const p of [n.icon, n.checkbox, n.numbering, n.dateText, n.notePos, n.urlPos]) {
       if (p) assertFiniteNumbers('vị trí nội dung', p.x, p.y)
     }

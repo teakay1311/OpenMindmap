@@ -28,6 +28,20 @@ function gapChain(kind: LayoutKind = 'logic', gap = 1e308) {
 }
 
 describe('P2 level_gap geometry', () => {
+  test('F01 valid long text keeps every line and finite geometry before cache publication', () => {
+    const d = newProjectDoc('F01 long text')
+    d.topics[0].text = 'a\n'.repeat(80000)
+    const raw = JSON.stringify(d)
+    const scene = buildScene(d, { strictGeometry: true })
+    expect(scene.nodes[0].textLines).toHaveLength(80001)
+    expect(scene.nodes[0].textLineY).toHaveLength(80001)
+    expect(scene.nodes[0].textLineY.every(Number.isFinite)).toBe(true)
+    expect(scene.nodes[0].textLines.every(line => Number.isFinite(line.width))).toBe(true)
+    expect(Object.values(scene.bounds).every(Number.isFinite)).toBe(true)
+    expect(JSON.stringify(d)).toBe(raw)
+  })
+
+
   test('P2 review floating placement terminates when a finite increment cannot advance', () => {
     const script = `import {newProjectDoc,newTopic,defaultLayout} from './lib/core/types';import {computeLayout} from './lib/layout/engine';
       const d=newProjectDoc('finite nonprogress');d.layout={...defaultLayout('concept'),level_gap:1e308,start_angle_deg:0};
