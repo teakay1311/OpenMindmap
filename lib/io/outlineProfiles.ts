@@ -91,15 +91,15 @@ export function parseMD2(lines: string[]): OutlineNode[] {
   const byPath = new Map<string, { node: OutlineNode; line: number }>()
   outside.forEach((line, index) => {
     if (!line.trim()) return
-    const heading = line.match(/^# (.*)$/)
-    const bullet = line.match(/^( *)- (.*)$/)
+    const heading = line.match(/^# ([\s\S]*)$/)
+    const bullet = line.match(/^( *)- ([\s\S]*)$/)
     if (!heading && !bullet) error(index, 'cần H1, bullet hoặc metadata hợp lệ')
     const depth = heading ? 0 : bullet![1].length / 2 + 1
     if (!Number.isInteger(depth) || depth > stack.length) error(index, 'cấp cây không hợp lệ')
     if (byPath.size >= LIMITS.nodes || depth >= LIMITS.depth) error(index, 'vượt giới hạn số node hoặc độ sâu')
     let title = heading ? heading[1] : bullet![2], checked: boolean | null = null
     if (!heading) {
-      const cb = title.match(/^\[([xX ])\] (.*)$/)
+      const cb = title.match(/^\[([xX ])\] ([\s\S]*)$/)
       if (cb) { checked = cb[1] !== ' '; title = cb[2] }
     }
     const node: OutlineNode = { text: title, notes: null, checked, children: [] }

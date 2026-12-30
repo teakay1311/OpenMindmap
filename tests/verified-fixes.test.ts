@@ -2520,3 +2520,14 @@ describe('IO8 numeric commit boundaries', () => {
     }
   })
 })
+
+test('IO8 review: invalid numeric import is rejected before a leave prompt or draft transition', async () => {
+  app.getState().startEdit('child', 'title'); app.getState().updateDraft('Draft stays intact')
+  const before = app.getState(), storage = [...memory.entries()]
+  const invalid = newProjectDoc('Invalid numeric'); invalid.topics[0].style.text = { font_size_pt: -10 }
+  const task = app.getState().importOutline(invalid)
+  expect(app.getState().leavePrompt).toBeNull()
+  expect(await task).toBe(false)
+  expect(app.getState().doc).toBe(before.doc); expect(app.getState().editor).toBe(before.editor)
+  expect(app.getState().past).toEqual(before.past); expect([...memory.entries()]).toEqual(storage)
+})

@@ -562,12 +562,16 @@ export const useApp = create<AppState>((set, get) => ({
       return true
     })
   },
-  importOutline: (doc, options) => requestTransition(async () => {
-    assertValidImportedProject(doc, { validationSource: options?.validationSource })
-    const ok = await writeCandidate('import:' + doc.project_id, doc, true)
-    if (ok) get().toast('success', 'Đã tạo dự án từ tệp nhập', get().doc!.name)
-    return ok
-  }),
+  importOutline: (doc, options) => {
+    try { assertValidImportedProject(doc, { validationSource: options?.validationSource }) }
+    catch (e) { reportError('Tệp dự án không hợp lệ', e); return Promise.resolve(false) }
+    return requestTransition(async () => {
+      assertValidImportedProject(doc, { validationSource: options?.validationSource })
+      const ok = await writeCandidate('import:' + doc.project_id, doc, true)
+      if (ok) get().toast('success', 'Đã tạo dự án từ tệp nhập', get().doc!.name)
+      return ok
+    })
+  },
   closeProject: () => requestTransition(async () => {
     await withStorageWrite(() => saveSettings({ ...loadSettings(), lastProjectId: null }))
     deactivate()

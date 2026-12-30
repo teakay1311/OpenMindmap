@@ -72,7 +72,7 @@ try {
   })
   await check('IO-MD-BUG02-BUG03', async () => {
     const d = structuredClone(fixture.a); d.topics[0].checkbox = true
-    Object.assign(d.topics.find(t => t.id === 'branch-a'), { text: '[x] Việc còn chờ', checkbox: null,
+    Object.assign(d.topics.find(t => t.id === 'branch-a'), { text: '[x] Việc\u2028còn\u2029chờ', checkbox: null,
       notes: '<!-- mindmap-note:start topic-path="0" -->\n literal note \n<!-- mindmap-note:end -->' })
     Object.assign(d.topics.find(t => t.id === 'branch-b'), { text: '', parent_id: null, role: 'floating', checkbox: false, notes: 'Floating note\n' })
     await seed(d); const before = await state(), storage = await disk(), file = await output('md', 'literal-root-checkbox')

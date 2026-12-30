@@ -121,3 +121,11 @@ describe('IO8 Markdown BUG02 BUG03', () => {
     expect(r.d.topics).toHaveLength(1); expect(r.d.topics[0]).toMatchObject({ text: '', checkbox: false, notes: 'Branch note', role: 'central' })
   })
 })
+
+test('IO8 review: MD Unicode line and paragraph separators survive root child and checkbox titles', () => {
+  for (const separator of ['\u2028', '\u2029']) for (const checked of [null, false, true]) {
+    const text = 'A' + separator + 'B', d = fixture([text, text, text, text])
+    d.topics.forEach(t => { t.checkbox = checked })
+    expect(projection(roundtrip(d, 'md').d, true)).toEqual(projection(d, true))
+  }
+})
