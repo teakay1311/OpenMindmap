@@ -90,6 +90,14 @@ Lệnh đóng gói từ chối ghi đè đầu ra có cùng tên. Kết quả đ
 
 Schema Project V3 được lưu tại [docs/project-format-v3.schema.json](docs/project-format-v3.schema.json). Chỉ các trường được hỗ trợ bởi định dạng đích mới được giữ khi xuất sang Markdown, OPML hoặc TXT.
 
+### TXT: MindMap-TXT-2
+
+Bản sửa xuất TXT với dòng đầu `#!OpenMindmap<TAB>MindMap-TXT-2` (`<TAB>` là một Tab thật). Mỗi dòng node gồm Tab theo cấp cây rồi một chuỗi JSON, ví dụ `""` cho tiêu đề rỗng. Chuỗi JSON giữ nguyên khoảng trắng, dấu nháy, Tab, CR/newline, backslash và Unicode. Chỉ Tab trước chuỗi là cấp cây; cấp đầu là 0, không nhảy quá một cấp. Dòng trắng không tạo node. File khai báo profile nhưng sai cú pháp hoặc chưa hỗ trợ phiên bản sẽ báo lỗi trước khi nhập, không đoán sang grammar cũ.
+
+TXT không có declaration vẫn dùng parser cũ (Tab hoặc spaces 2/4, escape cũ). Có thể có BOM đầu file hoặc CRLF. Declaration chỉ được nhận ở dòng đầu; chuỗi giống declaration trong title được encode như nội dung. Output TXT cũ escape Tab trong title nên không trùng declaration có Tab thật. File bên ngoài tình cờ trùng toàn bộ declaration được coi là profile mới; cú pháp này được dành riêng.
+
+TXT giữ cây/thứ tự/title, không giữ notes/checkbox/URL/ngày/icon/đánh số/ảnh/nối chéo/nét vẽ/style/layout/theme. Bản mới đọc file cũ; **0.2.6 không được cam kết đọc đầy đủ file profile mới**. Giữ file xuất mới và JSON nguồn khi quay lại bản cũ; không dùng bản cũ ghi đè để chuyển đổi.
+
 ## Giấy phép
 
 Mã nguồn OpenMindmap được cấp phép theo Apache License 2.0. Xem [LICENSE](LICENSE). Font Inter và Node.js được phân phối theo giấy phép riêng, xem [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Các dependency khác giữ nguyên giấy phép riêng của chúng.

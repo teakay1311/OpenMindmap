@@ -200,7 +200,7 @@ export function ImportDialog() {
                   ok = await st.importOutline({ ...remapProject(preview.nativeDoc), name: effectiveName })
                   if (!ok) setCommitError('Tạo dự án mới từ JSON thất bại.')
                 } else {
-                  const { topics, centralId } = outlineToTopics(preview.roots)
+                  const { topics, centralId } = outlineToTopics(preview.roots, { preserveEmptyText: preview.preserveEmptyText })
                   const base = newProjectDoc(effectiveName)
                   const doc: ProjectDocV3 = {
                     ...base,

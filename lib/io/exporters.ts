@@ -6,6 +6,7 @@
  * Không dùng screenshot viewport (LOCK-08/14.7).
  * ============================================================ */
 import jsPDF from 'jspdf'
+import { TXT_HEADER } from './outlineProfiles'
 import { ProjectDocV3, Topic, DrawingObject, LIMITS, validTopicUrl } from '../core/types'
 import { childrenOf, getTopic, rootsOf, descendantsOf } from '../core/tree'
 import { buildScene, sceneToSVG, SceneOpts, Scene, CROSSLINK_LABEL_FONT } from '../scene/scene'
@@ -252,11 +253,11 @@ export function prepareOPML(doc: ProjectDocV3, opts: ExportOptions): {
 
 /* ---------------- TXT — MindMap-TXT-1 ---------------- */
 export function exportTXT(doc: ProjectDocV3, opts: ExportOptions): string {
-  const encode = (s: string) => s.replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n')
+  const encode = (s: string) => JSON.stringify(s)
   const visibleOnly = opts.visibility === 'visibleOnly'
   const scopeRoot = exportScopeRoot(doc, opts)
   const roots = scopeRoot ? [scopeRoot] : rootsOf(doc)
-  const lines: string[] = []
+  const lines: string[] = [TXT_HEADER]
   const emit = (pid: string, depth: number) => {
     childrenOf(doc, pid).forEach((k) => {
       // SRS 14.6.3: một Tab cho một cấp khi Export

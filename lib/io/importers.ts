@@ -6,6 +6,7 @@
  * ============================================================ */
 import { ProjectDocV3, parseProjectJSON, uuid, newTopic, Topic, LIMITS, validTopicUrl } from '../core/types'
 import { descendantsOf } from '../core/tree'
+import { profileLines, parseTXT2 } from './outlineProfiles'
 
 export type ImportFormat = 'json' | 'md' | 'opml' | 'txt'
 
@@ -28,6 +29,7 @@ export interface ImportPreview {
   checkboxCount: number
   warnings: string[]
   lossReport: string[]
+  preserveEmptyText?: boolean
   nativeDoc?: ProjectDocV3 // JSON native: mở giữ ID hoặc nhập thành dự án mới
   synthesizedUpdatedAt?: boolean
   normalizedV3RevisionZero?: true
@@ -260,7 +262,9 @@ export function parseOPML(text: string): { roots: OutlineNode[]; warnings: strin
 }
 
 /* ---------------- TXT — MindMap-TXT-1 ---------------- */
-export function parseTXT(text: string, spaceWidth: 2 | 4 | null): { roots: OutlineNode[]; warnings: string[]; spaceWidth: 2 | 4 | null } {
+export function parseTXT(text: string, spaceWidth: 2 | 4 | null): { roots: OutlineNode[]; warnings: string[]; spaceWidth: 2 | 4 | null; preserveEmptyText?: boolean } {
+  const profile = profileLines(text, 'txt')
+  if (profile) return { roots: parseTXT2(profile), warnings: [], spaceWidth: null, preserveEmptyText: true }
   const warnings: string[] = []
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const decode = (s: string) => s.replace(/\\\\/g, '\x00').replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\x00/g, '\\')
@@ -345,10 +349,11 @@ export function buildImportPreview(fileName: string, content: string, spaceWidth
     preview.warnings = warnings
     preview.lossReport.push('Mất: free-form tọa độ, style, drawing, crosslink (ngoài profile).')
   } else {
-    const { roots, warnings, spaceWidth: eff } = parseTXT(content, spaceWidth)
+    const { roots, warnings, spaceWidth: eff, preserveEmptyText } = parseTXT(content, spaceWidth)
     preview.roots = roots
     preview.warnings = warnings
     preview.spaceWidth = eff
+    preview.preserveEmptyText = preserveEmptyText
     preview.lossReport.push('Mất: notes, style, checkbox, drawing, liên kết, ngày.')
   }
   const c = countOutline(preview.roots)
@@ -360,7 +365,7 @@ export function buildImportPreview(fileName: string, content: string, spaceWidth
 }
 
 /** OutlineNode[] → Topics cho project mới (root đầu = Central, sau = Floating) */
-export function outlineToTopics(roots: OutlineNode[]): { topics: Topic[]; centralId: string } {
+export function outlineToTopics(roots: OutlineNode[], { preserveEmptyText = false } = {}): { topics: Topic[]; centralId: string } {
   if (!roots.length) throw new Error('Tệp không có chủ đề nào để tạo dự án.')
   const topics: Topic[] = []
   let centralId = ''
@@ -368,7 +373,7 @@ export function outlineToTopics(roots: OutlineNode[]): { topics: Topic[]; centra
     const id = uuid()
     const t = newTopic({
       id, role, parent_id: parentId, order,
-      text: n.text || 'Chủ đề',
+      text: preserveEmptyText ? n.text : n.text || 'Chủ đề',
       notes: n.notes ?? null,
       url: n.url ?? null,
       checkbox: n.checked === null || n.checked === undefined ? null : n.checked,
