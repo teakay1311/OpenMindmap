@@ -1,7 +1,86 @@
 import { describe, test, expect } from 'bun:test'
-import { newProjectDoc, newTopic, parseProjectJSON, assertValidImportedProject } from '../lib/core/types'
+import { newProjectDoc, newTopic, parseProjectJSON, assertValidImportedProject, defaultLayout, LAYOUT_DEFAULTS, type LayoutKind } from '../lib/core/types'
 import { buildImportPreview } from '../lib/io/importers'
 import { computeLayout } from '../lib/layout/engine'
+import { buildScene, sceneToSVG, assertImportGeometry, computeBounds } from '../lib/scene/scene'
+
+// The browser supplies these metrics in production; deterministic canvas for node tests.
+Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+  ...globalThis.document,
+  createElement: () => ({ getContext: () => ({ font: '', save() {}, restore() {}, measureText: (s: string) => ({
+    width: s.length * 8, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 3,
+    actualBoundingBoxLeft: 0, actualBoundingBoxRight: s.length * 8,
+  }) }) }),
+} })
+
+function gapChain(kind: LayoutKind = 'logic', gap = 1e308) {
+  const d = newProjectDoc('P2 gap')
+  d.layout = { ...defaultLayout(kind), level_gap: gap, direction: 'right' }
+  let parent = d.central_topic_id
+  for (let i = 0; i < 5; i++) {
+    const t = newTopic({ id: `gap-${i}`, parent_id: parent, text: 'Infinity is ordinary text' })
+    d.topics.push(t); parent = t.id
+  }
+  return d
+}
+
+describe('P2 level_gap geometry', () => {
+  for (const kind of ['logic', 'tree', 'radial'] as const) test(`engine rejects overflow in ${kind}`, () => {
+    const d = gapChain(kind)
+    expect(() => computeLayout(d, () => ({ w: 100, h: 50 }), d.layout)).toThrow(/hình học/)
+  })
+  test('strict preview rejects hidden overflow before accepting a file', () => {
+    const d = gapChain(); d.topics[0].collapsed = true
+    const raw = JSON.stringify(d)
+    expect(() => buildImportPreview('gap.json', raw)).toThrow(/hình học/)
+    expect(JSON.stringify(d)).toBe(raw)
+  })
+  test('stored fallback uses current layout default once and never mutates source', () => {
+    for (const kind of ['logic', 'radial', 'tree'] as const) {
+      const d = gapChain(kind), raw = JSON.stringify(d)
+      const scene = buildScene(d)
+      expect((scene as typeof scene & { temporaryLevelGap?: number }).temporaryLevelGap).toBe(defaultLayout(kind).level_gap)
+      expect(scene.nodes).toHaveLength(6)
+      expect(Object.values(scene.bounds).every(Number.isFinite)).toBe(true)
+      const svg = sceneToSVG(scene, { padding: 24, background: 'canvas' })
+      expect(svg).not.toMatch(/(?:[=" ,])(?:-?Infinity|NaN)(?:[" ,]|$)/)
+      expect(JSON.stringify(d)).toBe(raw)
+    }
+  })
+  test('finite huge coordinates survive scene rounding and exponent bounds', () => {
+    const d = gapChain('logic', 1e307); d.topics = d.topics.slice(0, 2)
+    const scene = buildScene(d)
+    expect(scene.byId.get('gap-0')!.box.x).toBeGreaterThan(9e306)
+    expect(Object.values(scene.byId.get('gap-0')!.box).every(Number.isFinite)).toBe(true)
+    expect(scene.bounds.w).toBeGreaterThan(9e306)
+  })
+  test('every layout preserves normal inputs, branch_gap=0 and large safe gap', () => {
+    for (const kind of Object.keys(LAYOUT_DEFAULTS) as LayoutKind[]) {
+      const d = gapChain(kind, 240); d.layout.branch_gap = 0
+      expect(() => buildImportPreview('safe.json', JSON.stringify(d))).not.toThrow()
+      const scene = buildScene(d)
+      expect(Object.values(scene.bounds).every(Number.isFinite)).toBe(true)
+    }
+    expect(() => buildImportPreview('safe-large.json', JSON.stringify(gapChain('logic', 1e100)))).not.toThrow()
+  })
+  test('invalid preflight does not poison canvas or export caches', () => {
+    const d = gapChain('logic', 90), first = buildScene(d)
+    const before = first.nodes.map(n => ({ id: n.id, box: n.box }))
+    assertImportGeometry(gapChain('logic', 140))
+    expect(buildScene(d).nodes[0]).toBe(first.nodes[0])
+    try { buildImportPreview('bad.json', JSON.stringify(gapChain())) } catch {}
+    buildScene(gapChain(), { cacheForExport: true })
+    expect(buildScene(d).nodes.map(n => ({ id: n.id, box: n.box }))).toEqual(before)
+  })
+  test('finite boxes with overflowing combined spans and SVG padding are rejected', () => {
+    const d = gapChain('freeform', 90)
+    d.topics.forEach((t, i) => { t.manual_position = { x: i % 2 ? 1e308 : -1e308, y: i * 100 } })
+    expect(() => computeLayout(d, () => ({ w: 100, h: 50 }), d.layout)).toThrow(/hình học/)
+    const scene = buildScene(gapChain('logic', 90))
+    expect(() => sceneToSVG(scene, { padding: 1e308, background: 'canvas' })).toThrow(/viewBox/)
+    expect(() => computeBounds([], [{ id: 'bad', d: 'M 0 0 L 1e309 0', color: '#000', width: 1, dash: 'solid', from: 'a', to: 'b' }], [], [])).toThrow(/hình học/)
+  })
+})
 
 function set(doc: object, path: string, value: unknown) {
   const parts = path.replace(/\[(\d+)\]/g, '.$1').split('.'); let obj: any = doc

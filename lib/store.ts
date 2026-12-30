@@ -6,7 +6,7 @@
 'use client'
 
 import { create } from 'zustand'
-import { fitChangedFixedNodes, buildScene } from './scene/scene'
+import { fitChangedFixedNodes, buildScene, assertImportGeometry } from './scene/scene'
 import {
   ProjectDocV3, ImportValidationSource, Topic, newProjectDoc, getTheme, uuid, newTopic, LayoutKind, defaultLayout, isManualLayout, assertUniqueTopicIds, assertValidImportedProject, validProjectTimestamp, LIMITS, topicDepths,
 } from './core/types'
@@ -505,7 +505,11 @@ export const useApp = create<AppState>((set, get) => ({
     catch (e) { reportError('Không cập nhật được danh sách', e); return false }
   },
   openNativeDoc: async (doc, options) => {
-    try { assertValidImportedProject(doc, { validationSource: options?.validationSource }) }
+    try {
+      doc = structuredClone(doc); options = options && { ...options }
+      assertValidImportedProject(doc, { validationSource: options?.validationSource })
+      assertImportGeometry(doc)
+    }
     catch (e) { reportError('Tệp dự án không hợp lệ', e); return Promise.resolve(false) }
     const st = get()
     const taskId = options?.taskId ?? `oneshot:${doc.project_id}:${uuid()}`
@@ -531,6 +535,7 @@ export const useApp = create<AppState>((set, get) => ({
       }
     }
     return requestTransition(async () => {
+      assertImportGeometry(doc)
       const entry = verifiedNativeWrites.get(taskId)
       const expectedCandidateRaw = JSON.stringify(doc)
       const canRetryVerified = !!entry && entry.projectId === doc.project_id && entry.candidateRaw === expectedCandidateRaw
@@ -563,10 +568,15 @@ export const useApp = create<AppState>((set, get) => ({
     })
   },
   importOutline: (doc, options) => {
-    try { assertValidImportedProject(doc, { validationSource: options?.validationSource }) }
+    try {
+      doc = structuredClone(doc); options = options && { ...options }
+      assertValidImportedProject(doc, { validationSource: options?.validationSource })
+      assertImportGeometry(doc)
+    }
     catch (e) { reportError('Tệp dự án không hợp lệ', e); return Promise.resolve(false) }
     return requestTransition(async () => {
       assertValidImportedProject(doc, { validationSource: options?.validationSource })
+      assertImportGeometry(doc)
       const ok = await writeCandidate('import:' + doc.project_id, doc, true)
       if (ok) get().toast('success', 'Đã tạo dự án từ tệp nhập', get().doc!.name)
       return ok
@@ -1325,9 +1335,11 @@ export const useApp = create<AppState>((set, get) => ({
     }
     let resolvedPositions: Record<string, { x: number; y: number }> | undefined
     if (isManualLayout(st.doc.layout.kind) && typeof document !== 'undefined') {
-      const pos = buildScene(st.doc).layoutResult.pos
-      resolvedPositions = {}
-      pos.forEach((b, id) => { resolvedPositions![id] = { x: b.x, y: b.y } })
+      try {
+        const pos = buildScene(st.doc).layoutResult.pos
+        resolvedPositions = {}
+        pos.forEach((b, id) => { resolvedPositions![id] = { x: b.x, y: b.y } })
+      } catch (error) { reportError('Không thể nhân bản nhánh', error); return }
     }
     if (st.dispatch({ type: 'duplicateSubtree', id: src.id, resolvedPositions }, 'Nhân bản nhánh')) {
       // Dùng state mới (st.doc đã stale sau dispatch).

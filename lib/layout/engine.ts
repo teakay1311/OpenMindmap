@@ -6,6 +6,7 @@
  * ============================================================ */
 import { ProjectDocV3, Topic, LayoutSettings, isManualLayout } from '../core/types'
 import { childrenOf, getTopic, rootsOf, descendantsOf, buildIndex, idxChildren, idxDescendants, TreeIndex } from '../core/tree'
+import { assertFiniteBox, assertFiniteNumbers } from './geometry'
 
 export interface Box { x: number; y: number; w: number; h: number } // x,y = top-left world
 export interface LayoutResult {
@@ -29,6 +30,7 @@ interface RT { // cây runtime
 
 function buildRT(doc: ProjectDocV3, root: Topic, sizeOf: SizeOf, visibleIds: Set<string>, hiddenCount: Map<string, number>, idx: TreeIndex, gapNode: number): RT {
   const s = sizeOf(root)
+  assertFiniteNumbers('kích thước node', s.w, s.h)
   const node: RT = { t: root, box: { x: 0, y: 0, w: s.w, h: s.h }, kids: [], subH: s.h, subW: s.w, leaves: 1 }
   visibleIds.add(root.id)
   const kids = idxChildren(idx, root.id)
@@ -49,6 +51,7 @@ function buildRT(doc: ProjectDocV3, root: Topic, sizeOf: SizeOf, visibleIds: Set
     const sumW = node.kids.reduce((a, c) => a + c.subW, 0) + (node.kids.length - 1) * gapNode
     node.subW = Math.max(node.box.w, sumW)
   }
+  assertFiniteNumbers('kích thước nhánh', node.subW, node.subH)
   return node
 }
 
@@ -56,6 +59,7 @@ function buildRT(doc: ProjectDocV3, root: Topic, sizeOf: SizeOf, visibleIds: Set
 function layoutH(n: RT, dir: 1 | -1, xCenter: number, yTop: number, gapNode: number, gapLevel: number): void {
   n.box.x = xCenter - n.box.w / 2
   n.box.y = yTop
+  assertFiniteBox(n.box, 'cây ngang')
   if (!n.kids.length) return
   const totalH = n.kids.reduce((a, c) => a + c.subH, 0) + (n.kids.length - 1) * gapNode
   let cursor = yTop + (n.box.h - totalH) / 2 // căn giữa theo parent
@@ -71,6 +75,7 @@ function layoutH(n: RT, dir: 1 | -1, xCenter: number, yTop: number, gapNode: num
 function layoutV(n: RT, dirY: 1 | -1, xLeft: number, yCenter: number, gapNode: number, gapLevel: number): void {
   n.box.x = xLeft
   n.box.y = yCenter - n.box.h / 2
+  assertFiniteBox(n.box, 'cây dọc')
   if (!n.kids.length) return
   const totalW = n.kids.reduce((a, c) => a + c.subW, 0) + (n.kids.length - 1) * gapNode
   let cursor = xLeft + (n.box.w - totalW) / 2
@@ -97,6 +102,7 @@ function layoutRadial(n: RT, angle: number, radius: number, span: number, gapNod
   const r = Math.max(radius, isFinite(needRadius) ? needRadius : radius)
   n.box.x = Math.cos(angle) * r - n.box.w / 2
   n.box.y = Math.sin(angle) * r - n.box.h / 2
+  assertFiniteBox(n.box, 'radial')
   if (!n.kids.length) return
   const total = n.leaves
   let a0 = angle - clockwise * span / 2
@@ -199,6 +205,7 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
           isl.box.y = baseY
           while (placedBoxes.some((b) => boxesOverlapPad(isl.box, b, gapNode))) {
             isl.box.y += Math.max(isl.subH, isl.box.h) + gapNode
+            assertFiniteBox(isl.box, 'chủ đề nổi')
           }
         }
         walkFreeformRT(isl, gapNode, gapLevel, pos, placedBoxes)
@@ -495,6 +502,7 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
   // Bounds cây chính
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
   const extendBounds = (b: Box) => {
+    assertFiniteBox(b, 'biên layout')
     minX = Math.min(minX, b.x); minY = Math.min(minY, b.y)
     maxX = Math.max(maxX, b.x + b.w); maxY = Math.max(maxY, b.y + b.h)
   }
@@ -502,6 +510,7 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
   matrixCells?.forEach(extendBounds)
   if (!pos.size) { minX = 0; minY = 0; maxX = 200; maxY = 100 }
   mainBounds = { x: minX, y: minY, w: maxX - minX, h: maxY - minY }
+  assertFiniteBox(mainBounds, 'biên cây chính')
 
   // Floating islands hàng dưới
   if (islandRTs.length) {
@@ -540,6 +549,7 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
     pos.forEach(extendBounds)
   }
 
+  assertFiniteBox({ x: minX, y: minY, w: maxX - minX, h: maxY - minY }, 'biên layout cuối')
   return {
     pos,
     bounds: { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
@@ -669,6 +679,7 @@ function subtreeMaxX(n: RT): number {
 }
 
 function walkFreeformRT(n: RT, gapNode: number, gapLevel: number, pos: Map<string, Box>, placed: Box[]): void {
+  assertFiniteBox(n.box, 'bố cục tự do')
   pos.set(n.t.id, { ...n.box })
   const missingKids = n.kids.filter((k) => !k.t.manual_position)
   const totalMissingH = missingKids.reduce((sum, k) => sum + k.subH, 0) + Math.max(0, missingKids.length - 1) * gapNode

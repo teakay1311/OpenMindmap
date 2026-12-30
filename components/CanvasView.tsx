@@ -441,10 +441,10 @@ export function CanvasView() {
   }, [doc, focusRootId])
 
   const newTitleRevealId = editor?.field === 'title' && editor.selectAllOnStart ? editor.nodeId : null
-  const scene: Scene | null = useMemo(() => {
-    if (!doc || typeof document === 'undefined') return null
+  const [scene, sceneError] = useMemo<[Scene | null, unknown]>(() => {
+    if (!doc || typeof document === 'undefined') return [null, null]
     try {
-      if (!revealId && !focusRootId && !newTitleRevealId) return buildScene(doc, { includeDrawings: true })
+      if (!revealId && !focusRootId && !newTitleRevealId) return [buildScene(doc, { includeDrawings: true }), null]
       const ancestors = new Set<string>()
       const topics = new Map(doc.topics.map(topic => [topic.id, topic]))
       for (const seed of [revealId, focusRootId, newTitleRevealId]) {
@@ -454,12 +454,22 @@ export function CanvasView() {
           id = topics.get(id)?.parent_id
         }
       }
-      return buildScene({ ...doc, topics: doc.topics.map(topic => ancestors.has(topic.id) && topic.collapsed ? { ...topic, collapsed: false } : topic) }, { includeDrawings: true })
+      return [buildScene({ ...doc, topics: doc.topics.map(topic => ancestors.has(topic.id) && topic.collapsed ? { ...topic, collapsed: false } : topic) }, { includeDrawings: true }), null]
     } catch (e) {
       console.error('layout error', e)
-      return null
+      return [null, e]
     }
   }, [doc, revealId, focusRootId, newTitleRevealId])
+
+  const geometryNotice = useRef<string | null>(null)
+  useEffect(() => {
+    if (!doc || (!scene?.temporaryLevelGap && !sceneError)) { geometryNotice.current = null; return }
+    const key = `${doc.project_id}:${useApp.getState().generation}:${doc.document_revision}:${scene?.temporaryLevelGap ?? 'error'}`
+    if (geometryNotice.current === key) return
+    geometryNotice.current = key
+    if (scene?.temporaryLevelGap) useApp.getState().toast('warn', 'Đang dùng bố cục tạm', `Khoảng cấp tạm: ${scene.temporaryLevelGap}. Dữ liệu nguồn chưa đổi; hãy chỉnh Khoảng cấp để lưu bố cục hợp lệ.`)
+    else useApp.getState().toast('error', 'Không thể hiển thị sơ đồ', sceneError instanceof Error ? sceneError.message : String(sceneError))
+  }, [doc, scene?.temporaryLevelGap, sceneError])
 
   const scene2: Scene | null = useMemo(() => {
     // scene đã lọc focus + sắp z-order ổn định
@@ -2651,8 +2661,13 @@ function cmdBuildersDuplicateOnly(id: string) {
   if (!st.doc) return null
   let resolvedPos: { x: number; y: number } | undefined
   if (isManualLayout(st.doc.layout.kind)) {
-    const b = buildScene(st.doc).layoutResult.pos.get(id)
-    if (b) resolvedPos = { x: b.x, y: b.y }
+    try {
+      const b = buildScene(st.doc).layoutResult.pos.get(id)
+      if (b) resolvedPos = { x: b.x, y: b.y }
+    } catch (error) {
+      st.toast('error', 'Không thể nhân bản node', error instanceof Error ? error.message : String(error))
+      return null
+    }
   }
   return cmdBuilders.duplicateNodeOnly(st.doc, id, resolvedPos)
 }

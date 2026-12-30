@@ -648,21 +648,25 @@ function ArrangeTab({ ids }: { ids: string[] }) {
         <Row className="flex-wrap">
           {(['left', 'center', 'right'] as const).map((a) => (
             <button key={a} type="button" disabled={!isManualLayout(doc.layout.kind)} aria-label={a === 'left' ? 'Căn trái các node' : a === 'center' ? 'Căn giữa các node' : 'Căn phải các node'} className="rounded border border-[var(--border)] px-2.5 py-1 text-[11.5px] hover:bg-[var(--hover)] disabled:opacity-40" onClick={() => {
-              const scene = buildScene(doc)
-              const boxes = ids.flatMap(id => {
-                const box = scene.byId.get(id)?.box
-                const position = scene.layoutResult.pos.get(id)
-                return box && position ? [{ id, box, position }] : []
-              })
-              if (boxes.length < 2) return
-              const edge = (b: typeof boxes[number]['box']) => b.x + (a === 'center' ? b.w / 2 : a === 'right' ? b.w : 0)
-              const xs = boxes.map(({ box }) => edge(box))
-              const ref = a === 'left' ? Math.min(...xs) : a === 'right' ? Math.max(...xs) : xs.reduce((sum, x) => sum + x, 0) / xs.length
-              const items = boxes.flatMap(({ id, box, position }) => {
-                const dx = ref - edge(box)
-                return Math.abs(dx) < 0.001 ? [] : [{ id, from: position, to: { x: position.x + dx, y: position.y } }]
-              })
-              if (items.length) dispatch({ type: 'moveFreeform', items }, `Căn ${a}`)
+              try {
+                const scene = buildScene(doc)
+                const boxes = ids.flatMap(id => {
+                  const box = scene.byId.get(id)?.box
+                  const position = scene.layoutResult.pos.get(id)
+                  return box && position ? [{ id, box, position }] : []
+                })
+                if (boxes.length < 2) return
+                const edge = (b: typeof boxes[number]['box']) => b.x + (a === 'center' ? b.w / 2 : a === 'right' ? b.w : 0)
+                const xs = boxes.map(({ box }) => edge(box))
+                const ref = a === 'left' ? Math.min(...xs) : a === 'right' ? Math.max(...xs) : xs.reduce((sum, x) => sum + x, 0) / xs.length
+                const items = boxes.flatMap(({ id, box, position }) => {
+                  const dx = ref - edge(box)
+                  return Math.abs(dx) < 0.001 ? [] : [{ id, from: position, to: { x: position.x + dx, y: position.y } }]
+                })
+                if (items.length) dispatch({ type: 'moveFreeform', items }, `Căn ${a}`)
+              } catch (error) {
+                useApp.getState().toast('error', 'Không thể căn chỉnh node', error instanceof Error ? error.message : String(error))
+              }
             }}>{a === 'left' ? 'Căn trái' : a === 'center' ? 'Căn giữa' : 'Căn phải'}</button>
           ))}
         </Row>

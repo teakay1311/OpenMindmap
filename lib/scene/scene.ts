@@ -6,10 +6,11 @@ import { embeddedBitmap, validTopicUrl } from '../core/types'
  * Layer order (16.1): bg → hierarchy edges → node boxes/text/assets
  *                     → crosslinks → committed drawings → overlays(UI only)
  * ============================================================ */
-import { ProjectDocV3, Topic, DrawingObject, LayoutKind, ShapeKind, getTheme } from '../core/types'
+import { ProjectDocV3, Topic, DrawingObject, LayoutKind, ShapeKind, getTheme, defaultLayout } from '../core/types'
 import { resolveStyle, ResolvedStyle, ResolvedTextStyle, numberingPrefix } from '../core/style'
 import { childrenOf, getTopic, rootsOf, buildIndex, idxChildren, idxTopic, TreeIndex } from '../core/tree'
 import { computeLayout, LayoutResult, Box, FISHBONE_RIB_SLOPE } from '../layout/engine'
+import { GeometryError, assertFiniteBox, assertFiniteNumbers, pathNumbers } from '../layout/geometry'
 import { layoutTextBlock, fontString, measureCenteredText, measureTextWidth, PT_TO_WORLD, beginTextMeasurementSession, endTextMeasurementSession } from './text'
 
 export interface SceneTextStyle {
@@ -89,6 +90,7 @@ export const URL_BADGE_LINK_PATHS = [
 ] as const
 export interface SceneDrawing { obj: DrawingObject; d: string }
 export interface Scene {
+  temporaryLevelGap?: number
   nodes: SceneNode[]
   edges: SceneEdge[]
   crosslinks: SceneCrosslink[]
@@ -102,6 +104,8 @@ export interface Scene {
 }
 
 export interface SceneOpts {
+  /** Import preflight: no stored fallback or cache publication. */
+  strictGeometry?: boolean
   includeCollapsed?: boolean // export: mở toàn bộ subtree
   includeDrawings?: boolean
   cacheForExport?: boolean
@@ -577,7 +581,7 @@ function dashAttr(d: string): string {
 /* Làm tròn 2 số thập phân: loại "fp noise" (sai số 1e-15) giữa các lượt
  * layout — trước đây khiến ~3000 thuộc tính d/y/cy bị ghi lại DOM dù map
  * không đổi gì về hình ảnh (nguyên nhân chính của lag khi tài liệu lớn). */
-const q = (v: number): number => Math.round(v * 100) / 100
+const q = (v: number): number => Number.isFinite(v * 100) ? Math.round(v * 100) / 100 : v
 
 /* Cache nhận dạng SceneNode/Edge giữa các lượt buildScene: nếu node mới
  * giống hệt node cũ (mọi trường hiển thị) thì TÁI DỤNG object cũ →
@@ -651,14 +655,26 @@ function boxOverlapArea(a: Box, b: Box, pad = 0): number {
 export function buildScene(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
   beginTextMeasurementSession()
   try {
-    return buildSceneInner(doc, opts)
+    try {
+      return buildSceneInner(doc, opts)
+    } catch (error) {
+      if (opts.strictGeometry || !(error instanceof GeometryError)) throw error
+      const gap = defaultLayout(doc.layout.kind).level_gap
+      if (doc.layout.level_gap === gap) throw error
+      const copy = { ...doc, layout: { ...doc.layout, level_gap: gap } }
+      return { ...buildSceneInner(copy, opts), temporaryLevelGap: gap }
+    }
   } finally {
     endTextMeasurementSession()
   }
 }
 
+export function assertImportGeometry(doc: ProjectDocV3): void {
+  buildScene(doc, { includeCollapsed: true, includeDrawings: true, strictGeometry: true })
+}
+
 function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
-  const cache = opts.cacheForExport ? exportSceneCache : sceneCache
+  const cache = opts.strictGeometry ? null : opts.cacheForExport ? exportSceneCache : sceneCache
   const theme = getTheme(doc.theme_id)
   // Index O(1) của doc GỐC (style luôn resolve theo doc gốc)
   const docIdx = buildIndex(doc)
@@ -1060,12 +1076,27 @@ function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
   let edgesStable = edges
   if (cache && cache.edgesArr.length === edges.length && edges.every((e, i) => e === cache.edgesArr[i])) edgesStable = cache.edgesArr
   const nextCache = { nodes: nextNodeCache, edges: nextEdgeCache, crosslinks: nextCrossCache, drawings: nextDrawCache, nodesArr: nodesStable, edgesArr: edgesStable }
-  if (opts.cacheForExport) exportSceneCache = nextCache
-  else sceneCache = nextCache
 
   // Bounds (14.7: gồm stroke, text, ảnh, drawings)
   const matrixCells = layoutResult.matrixCells
   const bounds = computeBounds(nodes, edges, drawings, crosslinks, matrixCells)
+  for (const n of nodes) {
+    assertFiniteBox(n.box, 'node'); assertFiniteBox(n.textArea, 'vùng chữ'); assertFiniteBox(n.textBounds, 'biên chữ')
+    assertFiniteNumbers('node', n.r, n.strokeWidth, n.edgeWidth, ...n.textLineY, ...n.textLines.map(line => line.width))
+    for (const p of [n.icon, n.checkbox, n.numbering, n.dateText, n.notePos, n.urlPos]) {
+      if (p) assertFiniteNumbers('vị trí nội dung', p.x, p.y)
+    }
+    if (n.icon) assertFiniteNumbers('biểu tượng', n.icon.size)
+    if (n.checkbox) assertFiniteNumbers('checkbox', n.checkbox.size)
+  }
+  for (const c of crosslinks) {
+    assertFiniteNumbers('nối chéo', c.mid.x, c.mid.y, c.width)
+    if (c.labelBaselineY !== undefined) assertFiniteNumbers('nhãn nối chéo', c.labelBaselineY)
+  }
+  if (!opts.strictGeometry) {
+    if (opts.cacheForExport) exportSceneCache = nextCache
+    else sceneCache = nextCache
+  }
   return { nodes: nodesStable, edges: edgesStable, crosslinks, drawings, matrixCells, matrixStroke: themeDark ? '#64748B' : '#94A3B8', byId, bounds, layoutResult, canvasBg: theme.canvas }
 }
 
@@ -1132,7 +1163,7 @@ function drawingD(obj: DrawingObject): string {
 export function computeBounds(nodes: SceneNode[], edges: SceneEdge[], drawings: SceneDrawing[], crosslinks: SceneCrosslink[], cells: Box[] = []): Box {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
   const push = (x: number, y: number) => {
-    if (!isFinite(x) || !isFinite(y)) return
+    assertFiniteNumbers('biên scene', x, y)
     minX = Math.min(minX, x); minY = Math.min(minY, y)
     maxX = Math.max(maxX, x); maxY = Math.max(maxY, y)
   }
@@ -1148,7 +1179,7 @@ export function computeBounds(nodes: SceneNode[], edges: SceneEdge[], drawings: 
     push(b.x + b.w + 1, b.y + b.h + 1)
   })
   edges.forEach((e) => {
-    const nums = e.d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+    const nums = pathNumbers(e.d)
     for (let i = 0; i < nums.length; i += 2) {
       const hw = e.width / 2
       push(nums[i] - hw, nums[i + 1] - hw)
@@ -1156,7 +1187,7 @@ export function computeBounds(nodes: SceneNode[], edges: SceneEdge[], drawings: 
     }
   })
   crosslinks.forEach((c) => {
-    const nums = c.d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+    const nums = pathNumbers(c.d)
     for (let i = 0; i < nums.length; i += 2) push(nums[i], nums[i + 1])
     if (c.labelBox) {
       const b = c.labelBox
@@ -1166,6 +1197,7 @@ export function computeBounds(nodes: SceneNode[], edges: SceneEdge[], drawings: 
     }
   })
   drawings.forEach((dr) => {
+    pathNumbers(dr.d)
     dr.obj.points.forEach((p) => {
       const hw = dr.obj.width_world / 2 + 2
       push(p.x - hw, p.y - hw)
@@ -1173,7 +1205,9 @@ export function computeBounds(nodes: SceneNode[], edges: SceneEdge[], drawings: 
     })
   })
   if (!isFinite(minX)) return { x: 0, y: 0, w: 200, h: 120 }
-  return { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) }
+  const bounds = { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) }
+  assertFiniteBox(bounds, 'biên scene cuối')
+  return bounds
 }
 
 /* ============================================================
@@ -1192,6 +1226,7 @@ export function sceneToSVG(scene: Scene, opts: SVGOptions): string {
     w: scene.bounds.w + pad * 2,
     h: scene.bounds.h + pad * 2,
   }
+  assertFiniteBox(vb, 'viewBox SVG')
   const parts: string[] = []
   parts.push(`<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}" width="${Math.round(vb.w)}" height="${Math.round(vb.h)}">`)
   if (opts.background !== 'transparent') {

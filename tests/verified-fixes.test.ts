@@ -6,6 +6,37 @@ import { assertImportSize, buildImportPreview, detectFormat } from '../lib/io/im
 import { commitNativeOpen, inspectNativeImportId, persistProject, withStorageWrite } from '../lib/storage/persistence'
 import { copyBranch, pasteBranch } from '../lib/core/clipboard'
 
+function levelGapOverflowDoc() {
+  const d = newProjectDoc('P2 gap overflow'); d.layout.kind = 'logic'; d.layout.direction = 'right'; d.layout.level_gap = 1e308
+  let parent = d.central_topic_id
+  for (let i = 0; i < 5; i++) { const t = newTopic({ id: `p2-${i}`, parent_id: parent, text: 'Child' }); d.topics.push(t); parent = t.id }
+  return d
+}
+
+for (const method of ['openNativeDoc', 'importOutline'] as const) {
+  test(`P2 gap ${method} rejects before transition or storage writes`, async () => {
+    const before = Object.fromEntries(memory), st = app.getState(), incoming = levelGapOverflowDoc()
+    edit('Keep my draft')
+    const current = app.getState().doc, history = app.getState().past
+    expect(await app.getState()[method](incoming)).toBe(false)
+    expect(Object.fromEntries(memory)).toEqual(before)
+    expect(app.getState().doc).toBe(current); expect(app.getState().past).toBe(history)
+    expect(app.getState().generation).toBe(st.generation); expect(app.getState().leavePrompt).toBeNull()
+  })
+  test(`P2 gap ${method} commits the checked snapshot after leave wait`, async () => {
+    edit('Unsaved draft')
+    const incoming = newProjectDoc('Snapshot'); incoming.topics.push(newTopic({ id: 'snapshot-child', parent_id: incoming.central_topic_id, text: 'Safe' }))
+    const expected = JSON.stringify(incoming)
+    const opening = app.getState()[method](incoming)
+    expect(app.getState().leavePrompt).not.toBeNull()
+    incoming.layout.level_gap = 1e308; incoming.topics[1].text = 'External mutation'
+    await app.getState().chooseLeave('discard')
+    expect(await opening).toBe(true)
+    expect(JSON.stringify(app.getState().doc)).toBe(expected)
+    expect(JSON.parse(memory.get(K.project(incoming.project_id))!).topics[1].text).toBe('Safe')
+  })
+}
+
 const memory = new Map<string, string>()
 let failKey = ''
 let lockTail = Promise.resolve()
@@ -24,7 +55,12 @@ Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { lo
 } } })
 Object.assign(globalThis, {
   window: { addEventListener: events.addEventListener.bind(events), removeEventListener: events.removeEventListener.bind(events), matchMedia: () => ({ matches: false }) },
-  document: { documentElement: { classList: { toggle() {} }, style: {} }, addEventListener() {}, removeEventListener() {}, visibilityState: 'visible' },
+  document: { documentElement: { classList: { toggle() {} }, style: {} }, addEventListener() {}, removeEventListener() {}, visibilityState: 'visible',
+    createElement: () => ({ getContext: () => ({ font: '', save() {}, restore() {}, measureText: (s: string) => ({
+      width: s.length * 8, actualBoundingBoxAscent: 10, actualBoundingBoxDescent: 3,
+      actualBoundingBoxLeft: 0, actualBoundingBoxRight: s.length * 8,
+    }) }) }),
+  },
 })
 async function seed() {
   const old = app.getState()

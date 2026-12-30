@@ -8,6 +8,7 @@ import { ProjectDocV3, ImportValidationSource, parseProjectJSON, uuid, newTopic,
 import { descendantsOf } from '../core/tree'
 import { LOSS_REPORT_TEXT } from './lossReport'
 import { profileLines, parseTXT2, parseMD2 } from './outlineProfiles'
+import { assertImportGeometry } from '../scene/scene'
 
 export type ImportFormat = 'json' | 'md' | 'opml' | 'txt'
 
@@ -335,6 +336,7 @@ export function buildImportPreview(fileName: string, content: string, spaceWidth
   }
   if (format === 'json') {
     const { doc, report, synthesizedUpdatedAt, normalizedV3RevisionZero, validationSource } = parseProjectJSON(content)
+    assertImportGeometry(doc)
     preview.nativeDoc = doc
     preview.validationSource = validationSource
     preview.synthesizedUpdatedAt = synthesizedUpdatedAt

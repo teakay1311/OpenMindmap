@@ -13,9 +13,48 @@ import { NODE_ICONS } from '../lib/scene/icons'
 import { buildCatalogItems, copySelection, pasteFromClipboard } from '../lib/core/menuCatalog'
 import { computeLayout } from '../lib/layout/engine'
 import { buildScene, makeSizeOf, sceneToSVG, shapeBorderAnchor } from '../lib/scene/scene'
-import { exportOPML, estimatePNG, pngDimensionsFromWorld, planPdfMultipage } from '../lib/io/exporters'
+import { exportOPML, exportJSON, estimatePNG, pngDimensionsFromWorld, planPdfMultipage } from '../lib/io/exporters'
 import { layoutTextBlock } from '../lib/scene/text'
 import { requestInitialTitleSelection } from '../components/CanvasView'
+
+test('P2 gap stored fallback preserves linked graph through export, commands, reload and recovery', async () => {
+  const d = await linkedNotesFixture()
+  d.drawings.push({ id: 'gap-pen', kind: 'pen', points: [{ x: 10, y: 10 }, { x: 30, y: 20 }], color: '#123456', width_world: 2, opacity: 1, layer_order: 0 })
+  d.layout.kind = 'logic'; d.layout.direction = 'right'; d.layout.level_gap = 1e308
+  for (let i = 1; i < d.topics.length; i++) {
+    d.topics[i].parent_id = d.topics[i - 1].id; d.topics[i].role = 'normal'; d.topics[i].order = 0
+  }
+  // Keep the fixture's assets, image references, crosslinks and drawings intact.
+  const raw = JSON.stringify(d)
+  const { metaFromDoc } = await import('../lib/storage/projects')
+  memory.set(K.project(d.project_id), raw); memory.set(K.registry, JSON.stringify([metaFromDoc(d)]))
+  app.setState({ doc: null, persistedRaw: null, saveStatus: 'none' })
+  expect(await app.getState().openProject(d.project_id)).toBe(true)
+  const before = Object.fromEntries(memory), source = JSON.stringify(app.getState().doc)
+  const scene = buildScene(app.getState().doc!, { includeDrawings: true })
+  expect(scene.temporaryLevelGap).toBe(90)
+  expect(d.assets).toHaveLength(1); expect(d.drawings).toHaveLength(1)
+  expect(JSON.stringify(app.getState().doc)).toBe(source)
+  expect(Object.fromEntries(memory)).toEqual(before)
+  expect(JSON.parse(exportJSON(app.getState().doc!, verifiedOptions)).layout.level_gap).toBe(1e308)
+  expect(JSON.parse(exportJSON(app.getState().doc!, verifiedOptions)).assets).toEqual(d.assets)
+  const st = app.getState()
+  st.dispatch({ type: 'setLayout', before: st.doc!.layout, after: { ...st.doc!.layout, level_gap: 120 } }, 'Khoảng cấp')
+  st.undo(); expect(app.getState().doc!.layout.level_gap).toBe(1e308)
+  st.redo(); expect(app.getState().doc!.layout.level_gap).toBe(120)
+  expect((await app.getState().saveNow()).kind).toBe('saved')
+  expect(await app.getState().openProject(d.project_id)).toBe(true)
+  for (const key of ['topics', 'assets', 'crosslinks', 'drawings'] as const) expect(app.getState().doc![key]).toEqual(d[key])
+  const stored = app.getState().doc!, storedRaw = memory.get(K.project(d.project_id))!
+  const draft = { journal_schema_version: 1 as const, project_id: d.project_id, node_id: d.topics[1].id, field: 'title' as const,
+    base_document_revision: stored.document_revision, base_field_value: stored.topics[1].text, draft_text: 'P2 recovered', timestamp: new Date().toISOString() }
+  memory.set(K.journal(d.project_id), JSON.stringify(draft))
+  app.setState({ recovery: { open: true, candidates: [{ kind: 'draft', projectId: d.project_id, projectName: d.name, timestamp: draft.timestamp, detail: '', doc: stored, draft, baseRaw: storedRaw }] } })
+  expect(await app.getState().applyRecovery(0, true)).toBe(true)
+  expect(app.getState().doc!.topics[1].text).toBe('P2 recovered')
+  expect(app.getState().doc!.assets).toEqual(d.assets); expect(app.getState().doc!.crosslinks).toEqual(d.crosslinks)
+  expect(app.getState().doc!.drawings).toEqual(d.drawings); expect(memory.get(K.project(d.project_id))).toBe(storedRaw)
+})
 
 const memory = new Map<string, string>()
 let failKey = ''

@@ -661,6 +661,22 @@ function transferProject(id: string, name: string): string {
 }
 
 describe('Workspace Transfer v1 Integrity, Resume & Rollback', () => {
+  it('P2 gap transfer preserves stored-compatible overflow raw without using import preflight', async () => {
+    const doc = newProjectDoc('Stored gap transfer'); doc.layout.kind = 'logic'; doc.layout.level_gap = 1e308
+    let parent = doc.central_topic_id
+    for (let i = 0; i < 5; i++) { const t = newTopic({ id: `transfer-gap-${i}`, parent_id: parent, text: 'Child' }); doc.topics.push(t); parent = t.id }
+    const raw = JSON.stringify(doc)
+    const source = createMemoryStorage({ [STORAGE_KEYS.project(doc.project_id)]: raw, [STORAGE_KEYS.registry]: JSON.stringify([metaFromDoc(doc)]) })
+    setupBrowserGlobals(source)
+    const before = source.dump(), pkg = await exportWorkspaceReadonly(source, EXPECTED_LOCAL_ORIGIN)
+    expect((await validateTransferPackage(JSON.stringify(pkg), EXPECTED_LOCAL_ORIGIN)).ok).toBe(true)
+    const target = createMemoryStorage()
+    expect((await importWorkspaceTransactional(pkg, target, createMemoryJournal())).ok).toBe(true)
+    expect(target.getItem(STORAGE_KEYS.project(doc.project_id))).toBe(raw)
+    expect(source.dump()).toEqual(before)
+    const { buildImportPreview } = await import('../lib/io/importers')
+    expect(() => buildImportPreview('new-file.json', raw)).toThrow(/hình học/)
+  })
   it('T01 + T02: read-only export, SHA-256 tamper guard, non-empty guard, interrupt+resume, and cancel rollback', async () => {
     const doc = newProjectDoc('Dự án Nguồn 🚀')
     const trashed = newProjectDoc('Thùng rác cũ')

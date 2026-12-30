@@ -20,6 +20,7 @@ import {
   exportScopeError,
 } from '../lib/io/exporters'
 import { sceneToSVG } from '../lib/scene/scene'
+import { GeometryError } from '../lib/layout/geometry'
 import { ProjectDocV3, newProjectDoc, newTopic, getTheme, PROJECT_THEMES, uuid, LIMITS } from '../lib/core/types'
 import { getTopic, descendantsOf } from '../lib/core/tree'
 import { defaultSettings, isValidTrashItem, trashList, TrashItem } from '../lib/storage/projects'
@@ -369,12 +370,14 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
 
   const scopeError = useMemo(() => (doc && opts ? exportScopeError(doc, opts) : null), [doc, opts])
   const analysisState = useMemo(() => {
-    if (!doc || !opts) return { analysis: null as ReturnType<typeof analyzeExport> | null, error: null as string | null }
-    if (scopeError) return { analysis: null, error: scopeError }
+    if (!doc || !opts) return { analysis: null as ReturnType<typeof analyzeExport> | null, error: null as string | null, dataOnly: false }
+    if (scopeError) return { analysis: null, error: scopeError, dataOnly: false }
     try {
-      return { analysis: analyzeExport(doc, opts.format === 'json' ? { ...opts, includeDrawings: true, excludedDrawingIds: [] } : opts), error: null as string | null }
+      return { analysis: analyzeExport(doc, opts.format === 'json' ? { ...opts, includeDrawings: true, excludedDrawingIds: [] } : opts), error: null as string | null, dataOnly: false }
     } catch (e) {
-      return { analysis: null, error: e instanceof Error ? e.message : 'Không dựng được bản xem trước' }
+      const dataOnly = e instanceof GeometryError && (['txt', 'md', 'opml'].includes(opts.format)
+        || opts.format === 'json' && (opts.scope === 'entire' || !doc.drawings.length))
+      return { analysis: null, error: dataOnly ? null : e instanceof Error ? e.message : 'Không dựng được bản xem trước', dataOnly }
     }
   }, [doc, opts, scopeError])
   const analysis = analysisState.analysis
@@ -396,7 +399,7 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
     : null
 
   const doExport = async () => {
-    if (!analysis || analysisError || busy || stale) return
+    if ((!analysis && !analysisState.dataOnly) || analysisError || busy || stale) return
     if (opts.format === 'png' && est?.exceedsLimit) return
     if (opts.format === 'pdf' && pdfPlan && !pdfPlan.ok) return
     setBusy(true)
@@ -421,17 +424,17 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
       } else if (opts.format === 'txt') {
         download(exportTXT(snapshot, opts), fileName)
       } else if (opts.format === 'svg') {
-        download(exportSVG(analysis.scene, opts, analysis.padding), fileName)
+        download(exportSVG(analysis!.scene, opts, analysis!.padding), fileName)
       } else if (opts.format === 'png') {
         const { rasterizeSVG } = await import('../lib/io/exporters')
-        const svg = exportSVG(analysis.scene, opts, analysis.padding)
-        const fillBg = opts.background === 'canvas' ? analysis.scene.canvasBg : opts.background === 'white' ? '#FFFFFF' : true
+        const svg = exportSVG(analysis!.scene, opts, analysis!.padding)
+        const fillBg = opts.background === 'canvas' ? analysis!.scene.canvasBg : opts.background === 'white' ? '#FFFFFF' : true
         const canvas = await rasterizeSVG(svg, opts.pngScale, fillBg)
         const blob = await canvasToBlob(canvas)
         verifyExport()
         download(blob, fileName)
       } else if (opts.format === 'pdf') {
-        const blob = await exportPDF(analysis.scene, opts, analysis.padding)
+        const blob = await exportPDF(analysis!.scene, opts, analysis!.padding)
         verifyExport()
         download(blob, fileName)
       }
@@ -478,7 +481,7 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
         <>
           {stale && <span className="mr-auto rounded-lg bg-[var(--warningSoft)] px-2.5 py-1.5 text-[11.5px] font-medium text-[var(--warning)]">Bản xem trước cũ — <button type="button" className="underline" onClick={() => useApp.getState().openExport(state.scopeRootId)}>Cập nhật</button></span>}
           <button type="button" onClick={close} className="h-9 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-4 text-[13px] font-medium text-[var(--text)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--hover)]">Hủy</button>
-          <button type="button" onClick={doExport} disabled={!analysis || !!analysisError || busy || stale || (opts.format === 'png' && !!est?.exceedsLimit) || (opts.format === 'pdf' && !!pdfPlan && !pdfPlan.ok)}
+          <button type="button" onClick={doExport} disabled={(!analysis && !analysisState.dataOnly) || !!analysisError || busy || stale || (opts.format === 'png' && !!est?.exceedsLimit) || (opts.format === 'pdf' && !!pdfPlan && !pdfPlan.ok)}
             className="h-9 rounded-lg bg-[var(--accent)] px-5 text-[13px] font-medium text-[var(--onAccent)] shadow-sm transition-colors hover:bg-[var(--accentStrong)] disabled:cursor-not-allowed disabled:opacity-40">
             {busy ? 'Đang xuất…' : 'Xuất file'}
           </button>
@@ -486,20 +489,22 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
       }
     >
       {state.pendingLabel && <p role="status" className="mb-2 text-[12px] text-[var(--text2)]">Nhãn đang nhập được giữ lại. Tệp xuất dùng nhãn đã áp dụng.</p>}
+      {analysis?.scene.temporaryLevelGap && <p role="status" className="mb-2 text-[12px] text-[var(--warning)]">Bố cục hiển thị/xuất hình tạm dùng khoảng cấp {analysis.scene.temporaryLevelGap}. JSON giữ nguyên dữ liệu nguồn.</p>}
+      {analysisState.dataOnly && <p role="status" className="mb-2 text-[12px] text-[var(--warning)]">Không dựng được hình học. Vẫn có thể xuất dữ liệu nguồn theo định dạng đã chọn.</p>}
       <div className="grid grid-cols-1 gap-4 md:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
         {/* Preview 60-65% */}
         <div>
           <div data-export-preview-stage className={`flex h-[380px] md:h-[430px] items-center justify-center overflow-auto rounded-xl border border-[var(--border)] p-2 ${previewBgClass}`} style={previewInlineBg ? { background: previewInlineBg } : undefined}>
             {isImage && svgPreview && <div className="flex h-full w-full min-h-0 min-w-0 items-center justify-center" dangerouslySetInnerHTML={{ __html: svgPreview }} />}
             {isImage && !svgPreview && <div className="text-[12px] text-[var(--text2)]">{analysisError ?? 'Không dựng được bản xem trước'}</div>}
-            {!isImage && analysis && (
+            {!isImage && (analysis || analysisState.dataOnly) && (
               <pre className="h-full w-full overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--panel)] p-3 text-[11.5px] leading-relaxed text-[var(--text)]">
                 {opts.format === 'json'
                   ? JSON.stringify({ schema_version: 3, name: doc.name, topics: opts.scope === 'branch' && opts.scopeRootId ? 1 + descendantsOf(doc, opts.scopeRootId).length : doc.topics.length, note: 'JSON đầy đủ — xem trước rút gọn' }, null, 2)
                   : (opts.format === 'md' ? exportMarkdown(doc, opts) : opts.format === 'opml' ? opml!.xml : exportTXT(doc, opts)).slice(0, 3000)}
               </pre>
             )}
-            {!analysis && !isImage && <div className="max-w-full px-2 text-center text-[12px] text-[var(--danger)]">{analysisError ?? 'Không có nội dung để xuất'}</div>}
+            {!analysis && !analysisState.dataOnly && !isImage && <div className="max-w-full px-2 text-center text-[12px] text-[var(--danger)]">{analysisError ?? 'Không có nội dung để xuất'}</div>}
           </div>
           {opml && opml.removedCharacters > 0 && <p role="status" className="mt-2 text-[11.5px] text-[var(--warning)]">
             Bản xuất OPML đã loại {opml.removedCharacters} ký tự XML không hợp lệ trong {opml.affectedFields} trường. Dữ liệu nguồn được giữ nguyên.
