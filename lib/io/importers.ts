@@ -4,7 +4,7 @@
  * OPML (MindMap-OPML-1), TXT (MindMap-TXT-1) — SRS 14.1/14.6
  * Preflight → Parse → ImportedOutline → Preview → Tạo Project
  * ============================================================ */
-import { ProjectDocV3, parseProjectJSON, uuid, newTopic, Topic, LIMITS, validTopicUrl } from '../core/types'
+import { ProjectDocV3, ImportValidationSource, parseProjectJSON, uuid, newTopic, Topic, LIMITS, validTopicUrl } from '../core/types'
 import { descendantsOf } from '../core/tree'
 import { profileLines, parseTXT2, parseMD2 } from './outlineProfiles'
 
@@ -30,6 +30,7 @@ export interface ImportPreview {
   warnings: string[]
   lossReport: string[]
   preserveEmptyText?: boolean
+  validationSource?: ImportValidationSource
   nativeDoc?: ProjectDocV3 // JSON native: mở giữ ID hoặc nhập thành dự án mới
   synthesizedUpdatedAt?: boolean
   normalizedV3RevisionZero?: true
@@ -332,8 +333,9 @@ export function buildImportPreview(fileName: string, content: string, spaceWidth
     spaceWidth: null,
   }
   if (format === 'json') {
-    const { doc, report, synthesizedUpdatedAt, normalizedV3RevisionZero } = parseProjectJSON(content)
+    const { doc, report, synthesizedUpdatedAt, normalizedV3RevisionZero, validationSource } = parseProjectJSON(content)
     preview.nativeDoc = doc
+    preview.validationSource = validationSource
     preview.synthesizedUpdatedAt = synthesizedUpdatedAt
     preview.normalizedV3RevisionZero = normalizedV3RevisionZero
     preview.roots = jsonToOutline(doc)

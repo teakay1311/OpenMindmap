@@ -327,7 +327,10 @@ export interface MigrateReport {
   remapped: string[]
 }
 
+export type ImportValidationSource = 'external-v3' | 'legacy-migrated' | 'stored-compatible'
+
 export interface ParseResult {
+  validationSource: ImportValidationSource
   doc: ProjectDocV3
   report: MigrateReport
   synthesizedUpdatedAt?: boolean
@@ -354,7 +357,7 @@ function coerceLayout(raw: unknown): LayoutSettings {
     routing: (['curved', 'straight', 'elbow'].includes(l.routing as string) ? l.routing : base.routing) as EdgeRouting,
     sort_policy: (l.sort_policy === 'by_date' ? 'by_date' : 'user_order'),
     chronological: l.chronological === true,
-    start_angle_deg: typeof l.start_angle_deg === 'number' ? l.start_angle_deg : -90,
+    start_angle_deg: typeof l.start_angle_deg === 'number' && Number.isFinite(l.start_angle_deg) ? l.start_angle_deg : -90,
     snap_to_grid: l.snap_to_grid === true,
   }
 }
@@ -463,7 +466,49 @@ export function assertProjectTimestamps(doc: Pick<ProjectDocV3, 'created_at' | '
   }
 }
 
-export function parseProjectJSON(jsonText: string, { storedDepth = false } = {}): ParseResult {
+/** Numeric contract for newly imported V3 only; never applied to stored startup data. */
+function assertImportNumericRanges(data: Record<string, unknown>): void {
+  const record = (value: unknown): Record<string, unknown> =>
+    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  const range = (fields: Record<string, unknown>, key: string, path: string, min: number, max = Infinity, nullable = true) => {
+    const value = fields[key]
+    if (value === undefined || nullable && value === null) return
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+      const domain = max === Infinity ? `≥ ${min}` : `[${min}, ${max}]`
+      throw new Error(`${path}.${key}: phải là số hữu hạn ${domain}; nhận ${String(value).slice(0, 80)}`)
+    }
+  }
+  const layout = record(data.layout)
+  for (const [key, min] of [['start_angle_deg', -Infinity], ['node_gap', 4], ['branch_gap', 0], ['level_gap', 30], ['root_island_gap', 40]] as const) {
+    range(layout, key, 'layout', min, Infinity, false)
+  }
+  const text = (value: unknown, path: string) => {
+    const fields = record(value)
+    for (const [key, min, max] of [['font_size_pt', 6, 96], ['line_height_multiplier', 1, 2], ['paragraph_gap_world', 0, 32], ['wrap_width_world', 80, 800]] as const) range(fields, key, path, min, max)
+    if (fields.font_weight != null && ![400, 500, 600, 700].includes(fields.font_weight as number)) throw new Error(`${path}.font_weight: cần 400, 500, 600 hoặc 700`)
+    const padding = fields.padding_world
+    if (padding != null && (!Array.isArray(padding) || padding.length !== 4 || padding.some(v => typeof v !== 'number' || !Number.isFinite(v) || v < 0 || v > 64))) {
+      throw new Error(`${path}.padding_world: cần tuple 4 số hữu hạn trong [0, 64]`)
+    }
+  }
+  const group = (value: unknown, path: string) => {
+    const style = record(value), box = record(style.box_style)
+    text(style.text, `${path}.text`)
+    for (const [key, min, max] of [['width_world', 32, 1200], ['height_world', 24, 800], ['min_width_world', 0, Infinity], ['min_height_world', 0, Infinity], ['corner_radius_world', 0, 32], ['stroke_width_world', 0, 12]] as const) range(box, key, `${path}.box_style`, min, max)
+  }
+  group(data.map_style_overrides, 'map_style_overrides')
+  for (const [role, style] of Object.entries(record(data.role_style_defaults))) group(style, `role_style_defaults.${role}`)
+  if (Array.isArray(data.topics)) data.topics.forEach((raw, index) => {
+    const topic = record(raw), path = `topics[${index}]`
+    group(topic.style, `${path}.style`)
+    range(record(record(topic.style).hierarchy_edge), 'width_world', `${path}.style.hierarchy_edge`, 0.5, 12)
+    const branch = record(topic.branch_style_override)
+    range(branch, 'font_size_pt', `${path}.branch_style_override`, 6, 96)
+    range(branch, 'edge_width_world', `${path}.branch_style_override`, 0.5, 12)
+  })
+}
+
+export function parseProjectJSON(jsonText: string, { storedDepth = false, validationSource: internalSource }: { storedDepth?: boolean; validationSource?: 'stored-compatible' } = {}): ParseResult {
   const data = JSON.parse(jsonText) as Record<string, unknown>
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Tệp dự án không hợp lệ')
   if (!storedDepth) for (const field of ['created_at', 'updated_at'] as const) {
@@ -473,6 +518,8 @@ export function parseProjectJSON(jsonText: string, { storedDepth = false } = {})
   if (typeof svRaw !== 'number' || !Number.isFinite(svRaw)) throw new Error('schema_version không hợp lệ')
   if (data.project_id !== undefined && (typeof data.project_id !== 'string' || !data.project_id.trim())) throw new Error('ID dự án không hợp lệ')
   const sv = Math.floor(svRaw)
+  const validationSource: ImportValidationSource = internalSource === 'stored-compatible' ? internalSource : sv < 3 ? 'legacy-migrated' : 'external-v3'
+  if (validationSource === 'external-v3') assertImportNumericRanges(data)
   if (sv > 3) throw new Error(`SCHEMA_FUTURE: schema_version ${sv} mới hơn ứng dụng (hỗ trợ tối đa 3). Không ghi đè tệp nguồn.`)
   if (data.name !== undefined && data.name !== null && typeof data.name !== 'string') throw new Error('Trường name của dự án phải là chuỗi')
   const warnings: string[] = []
@@ -543,9 +590,9 @@ export function parseProjectJSON(jsonText: string, { storedDepth = false } = {})
     doc.document_revision = 1
     warnings.push('Đã chuẩn hóa revision của tệp về 1.')
   }
-  assertValidImportedProject(doc, { storedDepth })
+  assertValidImportedProject(doc, { storedDepth, validationSource })
   if (sv < 3) warnings.push(`Đã chuyển đổi schema v${sv} → v3. Tệp nguồn không bị sửa; bản chuyển đổi chỉ ghi khi Lưu/Xác nhận.`)
-  return { doc, report: { from: sv, warnings, remapped: [...new Set(remapped)] }, synthesizedUpdatedAt: !hasExplicitUpdatedAt,
+  return { doc, validationSource, report: { from: sv, warnings, remapped: [...new Set(remapped)] }, synthesizedUpdatedAt: !hasExplicitUpdatedAt,
     ...(normalizedV3RevisionZero ? { normalizedV3RevisionZero: true } : {}) }
 }
 
@@ -603,7 +650,8 @@ export function assertProjectReferences(doc: ProjectDocV3): void {
 }
 
 /** Shared by preview and the two import commits; never rewrites the input. */
-export function assertValidImportedProject(doc: ProjectDocV3, { storedDepth = false } = {}): void {
+export function assertValidImportedProject(doc: ProjectDocV3, { storedDepth = false, validationSource = 'external-v3' }: { storedDepth?: boolean; validationSource?: ImportValidationSource } = {}): void {
+  if (validationSource === 'external-v3') assertImportNumericRanges(doc as unknown as Record<string, unknown>)
   if (!storedDepth) assertProjectTimestamps(doc)
   if (!Array.isArray(doc.topics) || !Array.isArray(doc.assets) || !Array.isArray(doc.drawings) || !Array.isArray(doc.crosslinks)) throw new Error('Cấu trúc dự án không hợp lệ')
   if (typeof doc.project_id !== 'string' || !doc.project_id.trim()) throw new Error('ID dự án không hợp lệ')

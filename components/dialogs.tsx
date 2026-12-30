@@ -193,11 +193,11 @@ export function ImportDialog() {
                   const candidate = { ...preview.nativeDoc, name: effectiveName }
                   ok = await st.openNativeDoc(candidate, {
                     taskId: importTaskId.current, ignoreUpdatedAt: preview.synthesizedUpdatedAt,
-                    normalizedV3RevisionZero: preview.normalizedV3RevisionZero,
+                    normalizedV3RevisionZero: preview.normalizedV3RevisionZero, validationSource: preview.validationSource,
                   })
                   if (!ok) setCommitError('Không thể mở dự án giữ nguyên ID (có xung đột hoặc lỗi lưu). Hãy kiểm tra thông báo hoặc chọn "Nhập thành dự án mới (remap ID)".')
                 } else if (preview.nativeDoc) {
-                  ok = await st.importOutline({ ...remapProject(preview.nativeDoc), name: effectiveName })
+                  ok = await st.importOutline({ ...remapProject(preview.nativeDoc), name: effectiveName }, { validationSource: preview.validationSource })
                   if (!ok) setCommitError('Tạo dự án mới từ JSON thất bại.')
                 } else {
                   const { topics, centralId } = outlineToTopics(preview.roots, { preserveEmptyText: preview.preserveEmptyText })

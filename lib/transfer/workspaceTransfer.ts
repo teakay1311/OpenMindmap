@@ -385,7 +385,7 @@ export async function validateTransferPackage(
       if (entry.key.startsWith('omm.project.')) {
         if (entry.bytes > LIMITS.jsonBytes) throw new Error('Dự án vượt giới hạn dung lượng.')
         const id = entry.key.slice('omm.project.'.length)
-        parseProjectJSON(entry.value, { storedDepth: true })
+        parseProjectJSON(entry.value, { storedDepth: true, validationSource: 'stored-compatible' })
         const doc = readStoredProject(entry.value, id)
         if (!doc) throw new Error('ID hoặc cấu trúc dự án không khớp khóa lưu trữ.')
         projects.set(id, { doc, raw: entry.value })
@@ -394,7 +394,7 @@ export async function validateTransferPackage(
     for (const item of trash) {
       const raw = JSON.stringify(item.doc)
       if (utf8Bytes(raw).length > LIMITS.jsonBytes || !readStoredProject(raw, item.id)) throw new Error('Dữ liệu trong Thùng rác không hợp lệ.')
-      parseProjectJSON(raw, { storedDepth: true })
+      parseProjectJSON(raw, { storedDepth: true, validationSource: 'stored-compatible' })
     }
     const deletedDocs = new Map<string, TrashItem>()
     for (const item of trash) {
@@ -471,7 +471,7 @@ function validateAuxiliaryEntries(entries: WorkspaceTransferEntry[],
       const raw = String(row.json)
       const backup = readStoredProject(raw, id)
       if (!backup || backup.document_revision !== row.rev) throw new Error('Danh tính bản sao lưu không hợp lệ tại ' + key)
-      parseProjectJSON(raw, { storedDepth: true })
+      parseProjectJSON(raw, { storedDepth: true, validationSource: 'stored-compatible' })
       if (!scoped && metadata.get(id)?.ignoreLegacyAuxiliary) continue
       if (retained.some(mark => retentionAuxiliaryKey(mark, 'backup') === key && mark.backups.includes(sha256HexSync(raw)))) continue
       if (!owner || backup.created_at === owner.created_at) copies.push(backup)

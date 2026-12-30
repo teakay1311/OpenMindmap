@@ -2499,3 +2499,24 @@ describe('IO8 BUG05 native equivalent comparison', () => {
     }
   })
 })
+
+describe('IO8 numeric commit boundaries', () => {
+  test('direct open/remap/native commit reject invalid numeric data without writing', async () => {
+    const invalid = newProjectDoc('Invalid numeric'); invalid.topics[0].style.text = { font_size_pt: -10 }
+    const before = [...memory.entries()]
+    expect(await app.getState().openNativeDoc(invalid)).toBe(false)
+    expect(await app.getState().importOutline(invalid)).toBe(false)
+    expect((await commitNativeOpen(invalid)).kind).toBe('error')
+    expect([...memory.entries()]).toEqual(before)
+  })
+  test('parsed legacy policy reaches both open and import commit without becoming strict V3', async () => {
+    for (const mode of ['open', 'remap']) {
+      const legacy = newProjectDoc('Legacy numeric'); legacy.topics[0].style.text = { font_size_pt: -10 }
+      const p = buildImportPreview('legacy.json', JSON.stringify({ ...legacy, schema_version: 2 }))
+      const ok = mode === 'open'
+        ? await app.getState().openNativeDoc(p.nativeDoc!, { validationSource: p.validationSource })
+        : await app.getState().importOutline(p.nativeDoc!, { validationSource: p.validationSource })
+      expect(ok).toBe(true)
+    }
+  })
+})

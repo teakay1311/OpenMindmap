@@ -296,7 +296,7 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
     case 'concept': {
       centralRT.box.x = -centralRT.box.w / 2
       centralRT.box.y = -centralRT.box.h / 2
-      const start = (layout.start_angle_deg ?? -90) * (Math.PI / 180)
+      const start = (Number.isFinite(layout.start_angle_deg) ? layout.start_angle_deg! : -90) * (Math.PI / 180)
       const cw = layout.direction !== 'ccw'
       const total = centralRT.leaves
       let a = start

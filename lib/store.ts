@@ -8,7 +8,7 @@
 import { create } from 'zustand'
 import { fitChangedFixedNodes, buildScene } from './scene/scene'
 import {
-  ProjectDocV3, Topic, newProjectDoc, getTheme, uuid, newTopic, LayoutKind, defaultLayout, isManualLayout, assertUniqueTopicIds, assertValidImportedProject, validProjectTimestamp, LIMITS, topicDepths,
+  ProjectDocV3, ImportValidationSource, Topic, newProjectDoc, getTheme, uuid, newTopic, LayoutKind, defaultLayout, isManualLayout, assertUniqueTopicIds, assertValidImportedProject, validProjectTimestamp, LIMITS, topicDepths,
 } from './core/types'
 import { Command, applyCommand, deletionIds, cmdBuilders, makeChildTopic } from './core/commands'
 import { getTopic, descendantsOf, childrenOf, subtreeSize, isDescendantOrSelf } from './core/tree'
@@ -129,7 +129,7 @@ export interface AppState {
   deleteProject: (id: string) => void
   removeRecent: (id: string) => Promise<boolean>
   openNativeDoc: (doc: ProjectDocV3, options?: NativeComparisonOptions & { taskId?: string }) => Promise<boolean>
-  importOutline: (doc: ProjectDocV3) => Promise<boolean>
+  importOutline: (doc: ProjectDocV3, options?: { validationSource?: ImportValidationSource }) => Promise<boolean>
   closeProject: () => Promise<boolean>
   /* commands */
   dispatch: (cmd: Command, label: string) => boolean
@@ -505,7 +505,7 @@ export const useApp = create<AppState>((set, get) => ({
     catch (e) { reportError('Không cập nhật được danh sách', e); return false }
   },
   openNativeDoc: async (doc, options) => {
-    try { assertValidImportedProject(doc) }
+    try { assertValidImportedProject(doc, { validationSource: options?.validationSource }) }
     catch (e) { reportError('Tệp dự án không hợp lệ', e); return Promise.resolve(false) }
     const st = get()
     const taskId = options?.taskId ?? `oneshot:${doc.project_id}:${uuid()}`
@@ -562,8 +562,8 @@ export const useApp = create<AppState>((set, get) => ({
       return true
     })
   },
-  importOutline: (doc) => requestTransition(async () => {
-    assertValidImportedProject(doc)
+  importOutline: (doc, options) => requestTransition(async () => {
+    assertValidImportedProject(doc, { validationSource: options?.validationSource })
     const ok = await writeCandidate('import:' + doc.project_id, doc, true)
     if (ok) get().toast('success', 'Đã tạo dự án từ tệp nhập', get().doc!.name)
     return ok
