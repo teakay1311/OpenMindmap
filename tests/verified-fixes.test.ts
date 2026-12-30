@@ -2469,3 +2469,33 @@ test('P2 Fixed URL invalid-to-invalid and repeated value leave geometry and no-o
   expect(changeFixedUrl('javascript:other()')).toBe(true)
   expect(app.getState().doc).toEqual(changed);expect(app.getState().past).toHaveLength(history)
 })
+
+
+describe('IO8 BUG05 native equivalent comparison', () => {
+  test('normalizes parser defaults only for native import without rewriting stored raw', () => {
+    const original = app.getState().doc!
+    memory.set(K.registry, JSON.stringify([metaFromDoc(original)]))
+    const raw = memory.get(K.project(original.project_id))!
+    const imported = parseProjectJSON(raw).doc
+    expect(inspectNativeImportId(imported)).toMatchObject({ kind: 'equivalent', raw, doc: original })
+    expect(memory.get(K.project(original.project_id))).toBe(raw)
+    expect(JSON.stringify(original)).toBe(raw)
+  })
+  test('real text/style/seed/order/unknown changes still collide; shared comparison stays strict', async () => {
+    const { sameCanonicalProject } = await import('../lib/storage/projects')
+    const original = app.getState().doc!
+    memory.set(K.registry, JSON.stringify([metaFromDoc(original)]))
+    const imported = parseProjectJSON(JSON.stringify(original)).doc
+    expect(sameCanonicalProject(original, imported)).toBe(false)
+    for (const change of [
+      (d: typeof imported) => { d.topics[1].text += ' changed' },
+      (d: typeof imported) => { d.topics[1].style.text = { color: '#123456' } },
+      (d: typeof imported) => { d.topics[1].branch_color_seed = (d.topics[1].branch_color_seed! + 1) % 256 },
+      (d: typeof imported) => { d.topics[1].order++ },
+      (d: typeof imported) => { Object.assign(d.topics[1].style, { extension: true }) },
+    ]) {
+      const candidate = structuredClone(imported); change(candidate)
+      expect(inspectNativeImportId(candidate).kind).toBe('collision')
+    }
+  })
+})

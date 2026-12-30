@@ -1,5 +1,5 @@
 import { sha256HexSync } from './sha256'
-import { uuid, ProjectDocV3, assertDepthChange, assertUniqueTopicIds, topicDepths, assertProjectTimestamps } from '../core/types'
+import { uuid, ProjectDocV3, assertDepthChange, assertUniqueTopicIds, topicDepths, assertProjectTimestamps, stableSeed } from '../core/types'
 import { loadRegistry, metaFromDoc, upsertMeta, saveProjectAtomic, loadSettings, saveSettings, pushBackup, readStoredProject, trashList, isTrashRestorePending, STORAGE_KEYS, assertRegistryTarget, rawRegistryEntry, sameCanonicalProject, retireVerifiedRestore } from './projects'
 
 export { sameCanonicalProject } from './projects'
@@ -17,6 +17,17 @@ export type NativeCollisionCheck =
 export interface NativeComparisonOptions {
   ignoreUpdatedAt?: boolean
   normalizedV3RevisionZero?: true
+}
+
+// Match only the defaults normalizeTopic fills during native parsing.
+// Keep the original objects/raw for opening and every writer/proof check.
+function nativeComparisonView(doc: ProjectDocV3): ProjectDocV3 {
+  return { ...doc, topics: doc.topics.map(topic => ({
+    ...topic,
+    branch_color_seed: topic.branch_color_seed ?? stableSeed(topic.id),
+    style: { ...topic.style, text: topic.style?.text ?? {},
+      box_style: topic.style?.box_style ?? {}, hierarchy_edge: topic.style?.hierarchy_edge ?? {} },
+  })) }
 }
 
 export function inspectNativeImportId(doc: ProjectDocV3, options: NativeComparisonOptions = {}): NativeCollisionCheck {
@@ -60,7 +71,7 @@ export function inspectNativeImportId(doc: ProjectDocV3, options: NativeComparis
   }
   const comparison = options.normalizedV3RevisionZero && stored.document_revision === 0 && doc.document_revision === 1
     ? { ...doc, document_revision: 0 } : doc
-  if (sameCanonicalProject(comparison, stored, options.ignoreUpdatedAt)) {
+  if (sameCanonicalProject(nativeComparisonView(comparison), nativeComparisonView(stored), options.ignoreUpdatedAt)) {
     return { kind: 'equivalent', raw, doc: stored }
   }
   return {
