@@ -12,6 +12,7 @@ import { getBranchClipboard, pasteFromClipboard } from '../lib/core/menuCatalog'
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { placeOverlay } from '../lib/scene/overlay'
 import { useApp } from '../lib/store'
+import { validCamera } from '../lib/storage/projects'
 import { CROSSLINK_LABEL_FONT, NOTE_BADGE_PATH, URL_BADGE_LINK_PATHS, arrowShapePath, buildScene, computeBounds, measureNodeContent, nodeShapePath, shapeBorderAnchor, Scene, SceneNode, SceneEdge, SceneCrosslink, SceneDrawing } from '../lib/scene/scene'
 import { classifyAutoDragTarget, AutoDragResult } from '../lib/scene/dragTarget'
 import { resolveStyle } from '../lib/core/style'
@@ -2258,6 +2259,7 @@ function MiniMap({ scene2, camera, size, setCamera }: { scene2: Scene; camera: {
   const W = 180, H = 120
   const b = scene2.bounds
   const scale = Math.min((W - 12) / Math.max(1, b.w), (H - 12) / Math.max(1, b.h))
+  const validScale = Number.isFinite(scale) && scale > 0
   const viewW = (size.w / camera.zoom) * scale
   const viewH = (size.h / camera.zoom) * scale
   const toMini = (wx: number, wy: number) => ({
@@ -2265,24 +2267,36 @@ function MiniMap({ scene2, camera, size, setCamera }: { scene2: Scene; camera: {
     y: 6 + (wy - b.y) * scale,
   })
   const viewCenter = toMini(camera.x, camera.y)
+  const viewX = viewCenter.x - viewW / 2, viewY = viewCenter.y - viewH / 2
+  const showViewport = validScale && [viewX, viewY, viewW, viewH, viewCenter.x, viewCenter.y].every(Number.isFinite) && viewW >= 0 && viewH >= 0
+  const fromMini = (m: number, origin: number, span: number) => {
+    const direct = (m - 6) / scale + origin
+    if (Number.isFinite(direct)) return direct
+    const extent = span * scale
+    if (!Number.isFinite(extent) || extent <= 0) return NaN
+    const fraction = Math.max(0, Math.min(1, (m - 6) / extent))
+    return origin + fraction * span
+  }
   const jump = (e: React.PointerEvent) => {
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
     const mx = e.clientX - rect.left, my = e.clientY - rect.top
-    const wx = (mx - 6) / scale + b.x
-    const wy = (my - 6) / scale + b.y
-    setCamera({ ...camera, x: wx, y: wy })
+    if (!validScale || ![mx, my].every(Number.isFinite)) return
+    const next = { ...camera, x: fromMini(mx, b.x, b.w), y: fromMini(my, b.y, b.h) }
+    if (validCamera(next)) setCamera(next)
   }
   /* Rects của node chỉ phụ thuộc scene — memo để pan/zoom không dựng lại 1500 rect */
   const nodeRects = useMemo(() => scene2.nodes.map((n) => {
     const px = 6 + (n.box.x - b.x) * scale
     const py = 6 + (n.box.y - b.y) * scale
-    return <rect key={n.id} x={px} y={py} width={Math.max(2, n.box.w * scale)} height={Math.max(2, n.box.h * scale)} rx={1.5} fill={n.fill} stroke={n.stroke} strokeWidth={0.5} opacity={0.85} />
-  }), [scene2, scale, b.x, b.y])
+    const width = Math.max(2, n.box.w * scale), height = Math.max(2, n.box.h * scale)
+    if (!validScale || ![px, py, width, height].every(Number.isFinite)) return null
+    return <rect key={n.id} x={px} y={py} width={width} height={height} rx={1.5} fill={n.fill} stroke={n.stroke} strokeWidth={0.5} opacity={0.85} />
+  }), [scene2, scale, validScale, b.x, b.y])
   return (
     <div data-omm-control className="pointer-events-auto mr-auto shrink-0 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)] omm-fade-in" style={{ width: W, height: H, cursor: 'pointer', boxShadow: 'var(--shadow-md)' }} onPointerDown={jump} onPointerMove={(e) => e.buttons === 1 && jump(e)}>
       <svg width={W} height={H}>
         {nodeRects}
-        <rect x={viewCenter.x - viewW / 2} y={viewCenter.y - viewH / 2} width={viewW} height={viewH} fill="var(--accent)" fillOpacity={0.08} stroke="var(--accent)" strokeWidth={1.5} rx={3} />
+        {showViewport && <rect x={viewX} y={viewY} width={viewW} height={viewH} fill="var(--accent)" fillOpacity={0.08} stroke="var(--accent)" strokeWidth={1.5} rx={3} />}
       </svg>
     </div>
   )
