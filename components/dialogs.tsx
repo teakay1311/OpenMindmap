@@ -603,7 +603,7 @@ function OpenExportDialog({ state }: { state: ExportDialogState }) {
             </>
           )}
           {(opts.format === 'md' || opts.format === 'opml' || opts.format === 'txt') && (
-            <div className="rounded bg-[var(--bg)] p-2 text-[11px] leading-relaxed text-[var(--text2)]">{LOSS_REPORT_TEXT[0]}</div>
+            <div className="rounded bg-[var(--bg)] p-2 text-[11px] leading-relaxed text-[var(--text2)]">{LOSS_REPORT_TEXT[opts.format as 'md' | 'opml' | 'txt'].join(' ')}</div>
           )}
           <Field label="Tên tệp">
             <TextInput value={opts.fileName} onChange={(e) => upd({ fileName: e.target.value })} className="bg-[var(--bg)]" />

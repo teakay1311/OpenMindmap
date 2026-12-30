@@ -6,6 +6,7 @@
  * ============================================================ */
 import { ProjectDocV3, ImportValidationSource, parseProjectJSON, uuid, newTopic, Topic, LIMITS, validTopicUrl } from '../core/types'
 import { descendantsOf } from '../core/tree'
+import { LOSS_REPORT_TEXT } from './lossReport'
 import { profileLines, parseTXT2, parseMD2 } from './outlineProfiles'
 
 export type ImportFormat = 'json' | 'md' | 'opml' | 'txt'
@@ -347,19 +348,19 @@ export function buildImportPreview(fileName: string, content: string, spaceWidth
     preview.preserveEmptyText = preserveEmptyText
     preview.roots = roots
     preview.warnings = warnings
-    preview.lossReport.push('Mất: tọa độ, style, hình khối, nét vẽ, crosslink, ảnh, theme.')
+    preview.lossReport.push(...LOSS_REPORT_TEXT.md)
   } else if (format === 'opml') {
     const { roots, warnings } = parseOPML(content)
     preview.roots = roots
     preview.warnings = warnings
-    preview.lossReport.push('Mất: free-form tọa độ, style, drawing, crosslink (ngoài profile).')
+    preview.lossReport.push(...LOSS_REPORT_TEXT.opml)
   } else {
     const { roots, warnings, spaceWidth: eff, preserveEmptyText } = parseTXT(content, spaceWidth)
     preview.roots = roots
     preview.warnings = warnings
     preview.spaceWidth = eff
     preview.preserveEmptyText = preserveEmptyText
-    preview.lossReport.push('Mất: notes, style, checkbox, drawing, liên kết, ngày.')
+    preview.lossReport.push(...LOSS_REPORT_TEXT.txt)
   }
   const c = countOutline(preview.roots)
   Object.assign(preview, c)

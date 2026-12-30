@@ -32,10 +32,7 @@ export interface ExportOptions {
 
 export interface OutlierInfo { id: string; kind: string; distance: number }
 
-export const LOSS_REPORT_TEXT = [
-  'Mất: tọa độ & bố cục tự do, style chữ/hình khối, theme màu, crosslink, nét vẽ, ảnh đính kèm.',
-]
-
+export { LOSS_REPORT_TEXT } from './lossReport'
 
 /* ---------- Scope validation (14.2): one place for preview + exporters ---------- */
 /** Resolve the branch root once. Invalid/stale scope must never fall back to the whole map. */

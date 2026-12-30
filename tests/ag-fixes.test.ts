@@ -2066,3 +2066,24 @@ test('AG12 OLD-P preserves a valid timestamp and blocks stale active identity', 
   expect(await app.getState().duplicateProject(source.project_id)).toBe(false)
   expect([...memory]).toEqual(before)
 })
+
+test('IO8 BUG08 loss disclosures match supported metadata for MD OPML TXT', async () => {
+  const { buildImportPreview } = await import('../lib/io/importers')
+  const { exportMarkdown, exportOPML, exportTXT, LOSS_REPORT_TEXT } = await import('../lib/io/exporters')
+  const d = app.getState().doc!; const t = d.topics[0]
+  Object.assign(t, { url: 'https://example.com/', date: '2026-12-29', icon: { icon_id: 'star', size: 'm', position: 'before_title' },
+    numbering: { format: 'decimal', apply_to_subtree: true }, checkbox: false, notes: 'Keep this note' })
+  const options = { scope: 'entire', visibility: 'includeCollapsed' } as ExportOptions
+  for (const format of ['md', 'opml', 'txt'] as const) {
+    const text = format === 'md' ? exportMarkdown(d, options) : format === 'opml' ? exportOPML(d, options) : exportTXT(d, options)
+    const p = buildImportPreview('metadata.' + format, text), root = p.roots[0], loss = p.lossReport.join(' ')
+    expect(loss).toContain('ngày'); expect(loss).toContain('icon'); expect(loss).toContain('đánh số')
+    const exportLoss = (LOSS_REPORT_TEXT as unknown as Record<string, string[]>)[format]?.join(' ') ?? ''
+    expect(exportLoss).toContain('ngày'); expect(exportLoss).toContain('icon'); expect(exportLoss).toContain('đánh số')
+    if (format === 'txt') {
+      expect(root.notes).toBeNull(); expect(root.checked).toBeNull(); expect(loss).toContain('checkbox'); expect(loss).toContain('notes')
+    } else { expect(root.notes).toBe(t.notes); expect(root.checked).toBe(false); expect(loss).not.toContain('checkbox') }
+    if (format === 'opml') { expect(root.url).toBe(t.url); expect(loss).not.toContain('URL'); expect(exportLoss).not.toContain('URL') }
+    else { expect(root.url ?? null).toBeNull(); expect(loss).toContain('URL'); expect(exportLoss).toContain('URL') }
+  }
+})
