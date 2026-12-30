@@ -11,6 +11,7 @@ import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useApp, type NotesCompositionTarget } from '../lib/store'
 import { DEFAULT_TOPIC_FONT, resolveStyle } from '../lib/core/style'
 import { buildScene, makeSizeOf } from '../lib/scene/scene'
+import { assertFiniteNumbers } from '../lib/layout/geometry'
 import { getTopic, childrenOf, descendantsOf } from '../lib/core/tree'
 import { NodePropsPatch } from '../lib/core/commands'
 import { embeddedBitmap, PROJECT_THEMES, LAYOUT_DEFAULTS, LayoutKind, isManualLayout, validTopicUrl, NumberingFormat, ImagePlacement, WeightKind } from '../lib/core/types'
@@ -658,10 +659,12 @@ function ArrangeTab({ ids }: { ids: string[] }) {
                 if (boxes.length < 2) return
                 const edge = (b: typeof boxes[number]['box']) => b.x + (a === 'center' ? b.w / 2 : a === 'right' ? b.w : 0)
                 const xs = boxes.map(({ box }) => edge(box))
-                const ref = a === 'left' ? Math.min(...xs) : a === 'right' ? Math.max(...xs) : xs.reduce((sum, x) => sum + x, 0) / xs.length
+                const ref = a === 'left' ? Math.min(...xs) : a === 'right' ? Math.max(...xs) : xs.reduce((sum, x) => sum + x / xs.length, 0)
+                assertFiniteNumbers('căn chỉnh node', ref)
                 const items = boxes.flatMap(({ id, box, position }) => {
-                  const dx = ref - edge(box)
-                  return Math.abs(dx) < 0.001 ? [] : [{ id, from: position, to: { x: position.x + dx, y: position.y } }]
+                  const x = ref - (edge(box) - position.x)
+                  assertFiniteNumbers('vị trí căn chỉnh', x, position.y)
+                  return Math.abs(x - position.x) < 0.001 ? [] : [{ id, from: position, to: { x, y: position.y } }]
                 })
                 if (items.length) dispatch({ type: 'moveFreeform', items }, `Căn ${a}`)
               } catch (error) {

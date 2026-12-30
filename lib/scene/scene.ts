@@ -670,7 +670,8 @@ export function buildScene(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
 }
 
 export function assertImportGeometry(doc: ProjectDocV3): void {
-  buildScene(doc, { includeCollapsed: true, includeDrawings: true, strictGeometry: true })
+  buildScene(doc, { includeDrawings: true, strictGeometry: true })
+  if (doc.topics.some(t => t.collapsed)) buildScene(doc, { includeCollapsed: true, includeDrawings: true, strictGeometry: true })
 }
 
 function buildSceneInner(doc: ProjectDocV3, opts: SceneOpts = {}): Scene {
@@ -1355,7 +1356,9 @@ function arrowSVG(d: string, on: boolean, color: string, end = true): string {
 }
 
 export function arrowShapePath(d: string, end: boolean): string | null {
-  const nums = d.match(/-?\d+(\.\d+)?/g)?.map(Number) ?? []
+  let nums: number[]
+  try { nums = pathNumbers(d) }
+  catch (error) { if (error instanceof GeometryError) return null; throw error }
   const length = nums.length
   if (length < 4 || length % 2 !== 0 || nums.some(n => !Number.isFinite(n))) return null
   const x2 = end ? nums[length - 2] : nums[0]

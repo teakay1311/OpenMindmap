@@ -1663,6 +1663,9 @@ export function CanvasView() {
         const gridStep = Math.max(4, settings.gridSpacing * camera.zoom)
         const ox = size.w / 2 - camera.x * camera.zoom
         const oy = size.h / 2 - camera.y * camera.zoom
+        if (![gridStep, ox, oy].every(Number.isFinite)) return <p role="alert" className="m-4 rounded-lg border border-[var(--border)] bg-[var(--panel)] p-3 text-[13px]">
+          Không thể hiển thị ở mức thu phóng hiện tại. Hãy giảm thu phóng hoặc dùng Vừa màn hình. Bản lưu được giữ nguyên.
+        </p>
         const gx = ((ox % gridStep) + gridStep) % gridStep
         const gy = ((oy % gridStep) + gridStep) % gridStep
         return (

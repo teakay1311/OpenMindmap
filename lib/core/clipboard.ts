@@ -1,6 +1,7 @@
 import { Asset, Crosslink, isManualLayout, ProjectDocV3, stableSeed, Topic, uuid } from './types'
 import { buildIndex, descendantsOf, getTopic, idxAncestors, idxChildren } from './tree'
 import { Command } from './commands'
+import { assertFiniteNumbers } from '../layout/geometry'
 
 type Point = { x: number; y: number }
 export interface BranchClipboard {
@@ -100,6 +101,7 @@ export function pasteBranch(doc: ProjectDocV3, clip: BranchClipboard, parentId: 
   const delta = position && anchor
     ? { x: position.x - anchor.x, y: position.y - anchor.y }
     : { x: 32, y: 32 }
+  assertFiniteNumbers('độ dịch nhánh dán', delta.x, delta.y)
   const idMap = new Map(clip.topics.map(t => [t.id, uuid()]))
   const assetMap = new Map<string, string>()
   const assets: Asset[] = []
@@ -116,21 +118,25 @@ export function pasteBranch(doc: ProjectDocV3, clip: BranchClipboard, parentId: 
     const id = idMap.get(t.id)!
     const origin = root && multiple && isManualLayout(doc.layout.kind) ? positions.get(t.id)! : t.manual_position
     if (origin && !finite(origin)) throw new Error('Clipboard có tọa độ node không hợp lệ')
+    const manual_position = !multiple && root && position ? { ...position } : origin ? { x: origin.x + delta.x, y: origin.y + delta.y } : null
+    if (manual_position) assertFiniteNumbers('tọa độ nhánh dán', manual_position.x, manual_position.y)
     return { ...structuredClone(t), id, parent_id: root ? parentId : idMap.get(t.parent_id!)!,
       role: 'normal' as const,
       branch_color_seed: stableSeed(id),
       image: t.image ? { ...t.image, asset_id: assetMap.get(t.image.asset_id)! } : t.image,
-      manual_position: !multiple && root && position ? { ...position } : origin ? { x: origin.x + delta.x, y: origin.y + delta.y } : null }
+      manual_position }
   })
   const root = topics.find(t => t.id === idMap.get(clip.rootId))
   if (!root) throw new Error('Clipboard không có node gốc')
   const crosslinks = (clip.crosslinks ?? []).map(c => {
     if (c.waypoints?.some(p => !finite(p))) throw new Error('Clipboard có điểm uốn không hợp lệ')
+    const waypoints = !c.waypoints?.length ? c.waypoints : isManualLayout(doc.layout.kind)
+      ? c.waypoints.map(p => ({ x: p.x + delta.x, y: p.y + delta.y }))
+      : structuredClone(c.waypoints)
+    waypoints?.forEach(p => assertFiniteNumbers('điểm uốn nhánh dán', p.x, p.y))
     return {
       ...structuredClone(c), id: uuid(), source: idMap.get(c.source)!, target: idMap.get(c.target)!,
-      waypoints: !c.waypoints?.length ? c.waypoints : isManualLayout(doc.layout.kind)
-        ? c.waypoints.map(p => ({ x: p.x + delta.x, y: p.y + delta.y }))
-        : structuredClone(c.waypoints),
+      waypoints,
     }
   })
   if (multiple) {

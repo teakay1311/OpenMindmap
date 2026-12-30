@@ -3,6 +3,9 @@ import { newProjectDoc, newTopic, parseProjectJSON, assertValidImportedProject, 
 import { buildImportPreview } from '../lib/io/importers'
 import { computeLayout } from '../lib/layout/engine'
 import { buildScene, sceneToSVG, assertImportGeometry, computeBounds } from '../lib/scene/scene'
+import { arrowShapePath } from '../lib/scene/scene'
+import { spawnSync } from 'node:child_process'
+import { copyBranches, pasteBranch } from '../lib/core/clipboard'
 
 // The browser supplies these metrics in production; deterministic canvas for node tests.
 Object.defineProperty(globalThis, 'document', { configurable: true, value: {
@@ -25,6 +28,46 @@ function gapChain(kind: LayoutKind = 'logic', gap = 1e308) {
 }
 
 describe('P2 level_gap geometry', () => {
+  test('P2 review floating placement terminates when a finite increment cannot advance', () => {
+    const script = `import {newProjectDoc,newTopic,defaultLayout} from './lib/core/types';import {computeLayout} from './lib/layout/engine';
+      const d=newProjectDoc('finite nonprogress');d.layout={...defaultLayout('concept'),level_gap:1e308,start_angle_deg:0};
+      d.topics.push(newTopic({id:'kid',parent_id:d.central_topic_id,text:'Child'}),newTopic({id:'float',parent_id:null,role:'floating',order:1,text:'Floating'}));
+      try {computeLayout(d,()=>({w:100,h:50}),d.layout);process.exit(2)} catch(e){if(e.name!=='GeometryError')throw e;console.log('rejected')}`
+    const child = spawnSync(process.execPath, ['-e', script], { cwd: new URL('..', import.meta.url), timeout: 1500, encoding: 'utf8' })
+    expect(child.error?.message ?? '').toBe('')
+    expect(child.status).toBe(0); expect(child.stdout).toContain('rejected')
+  })
+  test('P2 review strict checks current collapsed distribution as well as expanded', () => {
+    const d = newProjectDoc('Collapsed bounds'); d.layout = { ...defaultLayout('balanced'), level_gap: 3.2e307 }
+    for (let i=0;i<3;i++) d.topics.push(newTopic({id:`k${i}`,parent_id:d.central_topic_id,text:'child',order:i,collapsed:i===0}))
+    for (let i=0;i<4;i++) d.topics.push(newTopic({id:`sib${i}`,parent_id:'k0',text:'child',order:i}))
+    for (let i=1;i<3;i++) d.topics.push(newTopic({id:`child${i}`,parent_id:`k${i}`,text:'child'}),newTopic({id:`grand${i}`,parent_id:`child${i}`,text:'child'}))
+    expect(() => buildScene(d,{includeCollapsed:true,strictGeometry:true})).not.toThrow()
+    expect(() => assertImportGeometry(d)).toThrow(/hình học/)
+  })
+  test('P2 review clipboard refuses nonfinite deltas before producing a command', () => {
+    const src = gapChain('logic',1.4e308);src.layout.direction='left';src.topics=src.topics.slice(0,3)
+    src.topics[2].parent_id=src.central_topic_id;src.topics[2].order=1
+    const positions=Object.fromEntries([...buildScene(src).layoutResult.pos].map(([id,b])=>[id,{x:b.x,y:b.y}]))
+    const clip=copyBranches(src,['gap-0','gap-1'],positions)!,dst=gapChain('freeform',1.4e308);dst.topics=dst.topics.slice(0,2)
+    const raw=JSON.stringify(dst)
+    expect(() => pasteBranch(dst,clip,dst.central_topic_id,{x:7e307,y:28})).toThrow(/hình học/)
+    expect(JSON.stringify(dst)).toBe(raw)
+  })
+  test('P2 review clipboard checks translated nodes and waypoints before command creation', () => {
+    const src=gapChain('logic',90);src.topics=src.topics.slice(0,3);src.topics[2].parent_id=src.central_topic_id
+    src.crosslinks=[{id:'link',source:'gap-0',target:'gap-1',waypoints:[{x:1e308,y:0}]}]
+    const dst=gapChain('freeform',90),raw=JSON.stringify(dst)
+    for (const secondX of [1e308,0]) {
+      const clip=copyBranches(src,['gap-0','gap-1'],{'gap-0':{x:0,y:0},'gap-1':{x:secondX,y:50}})!
+      expect(()=>pasteBranch(dst,clip,dst.central_topic_id,{x:1e308,y:0})).toThrow(/hình học/)
+      expect(JSON.stringify(dst)).toBe(raw)
+    }
+  })
+  test('P2 review arrow parser keeps finite exponent endpoints', () => {
+    expect(arrowShapePath('M 0 0 L 0 1e+308',true)).not.toBeNull()
+    expect(arrowShapePath('M 0 0 L NaN Infinity',true)).toBeNull()
+  })
   for (const kind of ['logic', 'tree', 'radial'] as const) test(`engine rejects overflow in ${kind}`, () => {
     const d = gapChain(kind)
     expect(() => computeLayout(d, () => ({ w: 100, h: 50 }), d.layout)).toThrow(/hình học/)

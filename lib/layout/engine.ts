@@ -6,7 +6,7 @@
  * ============================================================ */
 import { ProjectDocV3, Topic, LayoutSettings, isManualLayout } from '../core/types'
 import { childrenOf, getTopic, rootsOf, descendantsOf, buildIndex, idxChildren, idxDescendants, TreeIndex } from '../core/tree'
-import { assertFiniteBox, assertFiniteNumbers } from './geometry'
+import { GeometryError, assertFiniteBox, assertFiniteNumbers } from './geometry'
 
 export interface Box { x: number; y: number; w: number; h: number } // x,y = top-left world
 export interface LayoutResult {
@@ -204,7 +204,9 @@ export function computeLayout(doc: ProjectDocV3, sizeOf: SizeOf, layout: LayoutS
           isl.box.x = x
           isl.box.y = baseY
           while (placedBoxes.some((b) => boxesOverlapPad(isl.box, b, gapNode))) {
-            isl.box.y += Math.max(isl.subH, isl.box.h) + gapNode
+            const nextY = isl.box.y + Math.max(isl.subH, isl.box.h) + gapNode
+            if (!Number.isFinite(nextY) || nextY <= isl.box.y) throw new GeometryError('chủ đề nổi không thể tiến')
+            isl.box.y = nextY
             assertFiniteBox(isl.box, 'chủ đề nổi')
           }
         }
